@@ -168,8 +168,14 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
       <div class="check"><input id="freezeOn" type="checkbox"><label for="freezeOn" style="margin:0;color:inherit">Freeze that gun in place (no gravity while nobody holds it)</label></div>
       <label for="syncRepo">Shared poses (GitHub repository)</label>
       <div class="row">
-        <input id="syncRepo" type="text" value="LionHeartChiptuner/PoseKit-Poses" spellcheck="false" style="flex:1 1 60%">
+        <input id="syncRepo" type="text" value="LionHeartChiptuner/PoseKit-Content" spellcheck="false" style="flex:1 1 60%">
       </div>
+      <label for="forkSel">Sync from</label>
+      <div class="row" style="flex-wrap:nowrap">
+        <select id="forkSel" style="flex:1 1 auto;min-width:0"><option value="">Main repository</option></select>
+        <button id="btnForks" style="flex:0 0 auto" title="Search GitHub for forks of this repository again">Refresh</button>
+      </div>
+      <div id="forkStatus" class="sub" style="margin-top:4px" aria-live="polite"></div>
       <button id="btnSyncRepo" style="width:100%;margin-top:6px" title="Download the latest pose files from the repository's main folder into the game">Sync with GitHub repo</button>
       <button id="btnSyncPRs" style="width:100%;margin-top:6px" title="Download the pose files proposed in the repository's open pull requests (not merged yet) to try them out">Sync test poses (pull requests)</button>
       <div id="syncStatus" class="sub" style="margin-top:4px"></div>
@@ -241,11 +247,21 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
     <select id="targetSel" title="What the hand is holding"></select>
     <p id="partHint" class="sub" style="margin-top:4px">Load the gun's model from the game (or a capture) to pose its slide, bolt or charging handle.</p>
     <div id="magBox" class="hidden">
-      <label for="mTypes">Magazine types (matches every magazine of that type)</label>
-      <input id="mTypes" type="text" placeholder="e.g. Glock_Standard">
-      <label for="mIds">Magazine item IDs (optional)</label>
-      <input id="mIds" type="text" placeholder="MagazineGlock17">
-      <button id="btnLoadMag" class="hidden" style="margin-top:6px;width:100%">Load a compatible magazine's model</button>
+      <label for="magVarSel">Poses for</label>
+      <select id="magVarSel" title="A magazine held differently from the rest (e.g. a drum) can have poses of its own"></select>
+      <div id="magShared">
+        <label for="mTypes">Magazine types (matches every magazine of that type)</label>
+        <input id="mTypes" type="text" placeholder="e.g. Glock_Standard">
+        <label for="mIds">Magazine item IDs (optional)</label>
+        <input id="mIds" type="text" placeholder="MagazineGlock17">
+      </div>
+      <div id="magVarBox" class="hidden">
+        <label for="mvIds">Only for magazine item IDs</label>
+        <input id="mvIds" type="text" placeholder="e.g. MagazineAK47Drum">
+        <p class="sub" style="margin-top:4px">Slots left empty here use the shared magazine poses.</p>
+        <button id="btnDelVar" style="width:100%">Remove these separate poses</button>
+      </div>
+      <select id="magModelSel" class="hidden" style="margin-top:6px;width:100%" title="Load the model of a magazine this gun takes"></select>
     </div>
 
     <h2>Pose slots</h2>
@@ -350,9 +366,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 
 // ============================================================ constants & helpers
-const SLOT_ROWS = [['Idle','Idle'], ['Fore','Fore / Support'], ['FireStart','Fire start'], ['FireEnd','Fire end'], ['MagRelease','Mag release']];
+const SLOT_ROWS = [['Idle','Idle'], ['Fore','Fore / Support'], ['FireStart','Fire start'], ['FireEnd','Fire end'], ['MagRelease','Mag release'], ['SlideRelease','Slide release']];
 const SLOTS = SLOT_ROWS.flatMap(([k]) => [k + 'L', k + 'R']);
-const MAG_ROWS = [['Idle', 'Holding'], ['Retain', 'Retention']];
+const MAG_ROWS = [['Idle', 'Holding'], ['Insert', 'Inserting'], ['Retain', 'Retention']];
 const MAG_SLOTS = ['IdleL', 'IdleR', 'RetainL', 'RetainR'];
 const SIDE = s => s.slice(-1);
 const OTHER = s => s.slice(0, -1) + (SIDE(s) === 'L' ? 'R' : 'L');
@@ -590,7 +606,8 @@ function newProject() {
     limitRange: true, coupleTip: false, nudgeStep: 2,
     poses: {},   // gun poses
     parts: [],   // [{ path, name, type, rest: {p, r} (Unity, gun space), poses: {} }]
-    mag: { itemIds: '', magTypes: '', geo: null, name: '', poses: {}, palmed: [] },
+    // variants: separate poses for particular magazines (e.g. a drum), [{ itemIds, name, geo, poses, palmed }]
+    mag: { itemIds: '', magTypes: '', geo: null, name: '', poses: {}, palmed: [], variants: [], lastId: '', lastName: '' },
     pump: { rest: null, poses: {} }, // the forward pump: rest = its frame in gun space (Unity), poses relative to it
     compatMags: [],
   };
@@ -600,14 +617,17 @@ function newProject() {
 const RACK_RE = /slide|bolt|handle|charg|pump|fore.?end|lever|crank|cock/i;
 const partKey = path => 'part:' + path;
 const partOf = (t = target) => t.startsWith('part:') ? project.parts.find(p => p.path === t.slice(5)) : null;
+// The magazine poses being edited: the shared ones (magVar -1) or one magazine's own (index into mag.variants).
+let magVar = -1;
+const curVar = () => magVar >= 0 ? project.mag.variants[magVar] || null : null;
 function TP(t = target) {
   if (t === 'gun') return project.poses;
-  if (t === 'mag') return project.mag.poses;
+  if (t === 'mag') return curVar()?.poses || project.mag.poses;
   if (t === 'pump') return project.pump.poses;
   return partOf(t)?.poses || {};
 }
 const targetSlots = (t = target) => t === 'gun' ? SLOTS : t === 'mag' ? MAG_SLOTS : ['IdleL', 'IdleR'];
-function allPoseDicts() { return [project.poses, project.mag.poses, project.pump.poses, ...project.parts.map(p => p.poses)]; }
+function allPoseDicts() { return [project.poses, project.mag.poses, ...project.mag.variants.map(v => v.poses), project.pump.poses, ...project.parts.map(p => p.poses)]; }
 // The pump's frame at rest: from the gun model when loaded, else from the capture that posed it.
 const pumpInfo = () => project.geo?.pump?.path ? project.geo.pump : null;
 function pumpFrame() {
@@ -615,7 +635,7 @@ function pumpFrame() {
   return partFrame(xf ? { rest: xf } : null);
 }
 // Geometry shown for a target: the magazine has its own model; parts are shown on the gun.
-const viewGeo = () => target === 'mag' ? project.mag.geo : project.geo;
+const viewGeo = () => target === 'mag' ? curVar()?.geo || project.mag.geo : project.geo;
 // A part's pose frame (gun space, three.js coords) at rest.
 function partFrame(part) {
   const r = part?.rest || { p: [0, 0, 0], r: [0, 0, 0, 1] };
@@ -661,18 +681,19 @@ function persist() {
   saveTimer = setTimeout(() => {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(project)); }
     catch {
-      try { localStorage.setItem(STORE_KEY, JSON.stringify({ ...project, geo: null, glove: null, mag: { ...project.mag, geo: null } })); } catch { /* storage unavailable */ }
+      try { localStorage.setItem(STORE_KEY, JSON.stringify({ ...project, geo: null, glove: null, mag: { ...project.mag, geo: null, variants: project.mag.variants.map(v => ({ ...v, geo: null })) } })); } catch { /* storage unavailable */ }
     }
   }, 300);
 }
 function pushUndo() {
   const dict = TP();
-  undoStack.push({ target, slot: activeSlot, pose: dict[activeSlot] ? clone(dict[activeSlot]) : null });
+  undoStack.push({ target, magVar, slot: activeSlot, pose: dict[activeSlot] ? clone(dict[activeSlot]) : null });
   if (undoStack.length > 200) undoStack.shift();
 }
 function undo() {
   const u = undoStack.pop();
   if (!u) return toast('Nothing to undo');
+  if (u.target === 'mag' && u.magVar !== magVar && (u.magVar < 0 || project.mag.variants[u.magVar])) { magVar = u.magVar; buildGeo(); }
   const dict = TP(u.target);
   if (u.pose) dict[u.slot] = u.pose; else delete dict[u.slot];
   if (u.target !== target) setTarget(u.target, true);
@@ -997,7 +1018,7 @@ function esc(v) {
 }
 function targetLabel(t = target) {
   if (t === 'gun') return 'Gun';
-  if (t === 'mag') return 'Magazine';
+  if (t === 'mag') return curVar() ? 'Magazine · ' + varLabel(curVar()) : 'Magazine';
   if (t === 'pump') return 'Pump';
   const p = partOf(t);
   return p ? `${p.name}` : t.slice(5);
@@ -1025,8 +1046,40 @@ function refreshTargets() {
   sel.value = target;
   $('partHint').classList.toggle('hidden', geoParts.length > 0);
   $('magBox').classList.toggle('hidden', target !== 'mag');
-  $('btnLoadMag').classList.toggle('hidden', !(game.connected && project.compatMags?.length));
+  refreshMagVar();
 }
+// ---------- magazine variants: separate poses for particular magazines (e.g. a drum)
+const varLabel = v => v.name || splitList(v.itemIds)[0] || 'one magazine';
+function refreshMagVar() {
+  if (magVar >= project.mag.variants.length) magVar = -1;
+  const sel = $('magVarSel');
+  const has = d => Object.keys(d || {}).length > 0;
+  sel.innerHTML = `<option value="-1">All magazines (shared)${has(project.mag.poses) ? ' ●' : ''}</option>`
+    + project.mag.variants.map((v, i) => `<option value="${i}">${esc(varLabel(v))} only${has(v.poses) ? ' ●' : ''}</option>`).join('')
+    + '<option value="new">+ Separate poses for one magazine…</option>';
+  sel.value = String(magVar);
+  const v = curVar();
+  $('magShared').classList.toggle('hidden', !!v);
+  $('magVarBox').classList.toggle('hidden', !v);
+  if (v && document.activeElement !== $('mvIds')) $('mvIds').value = v.itemIds || '';
+  const mags = game.connected ? project.compatMags || [] : [];
+  $('magModelSel').classList.toggle('hidden', !mags.length);
+  if (mags.length) {
+    $('magModelSel').innerHTML = '<option value="">Load a compatible magazine\x27s model…</option>' + mags.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+  }
+}
+function selectMagVar(i) {
+  magVar = i;
+  if (!targetSlots().includes(activeSlot)) activeSlot = 'Idle' + SIDE(activeSlot);
+  select(null);
+  buildGeo(); refreshAll(); persist();
+}
+// New separate poses for one magazine, starting as a copy of the shared ones.
+function addMagVar(itemId, name, geo) {
+  project.mag.variants.push({ itemIds: itemId || '', name: name || '', geo: geo || null, poses: clone(project.mag.poses), palmed: clone(project.mag.palmed || []) });
+  return project.mag.variants.length - 1;
+}
+const findMagVar = id => id ? project.mag.variants.findIndex(v => splitList(v.itemIds).some(x => x.toLowerCase() === id.toLowerCase())) : -1;
 function setTarget(t, quiet) {
   if (t.startsWith('part:')) {
     const path = t.slice(5);
@@ -1076,9 +1129,11 @@ function refreshSlots() {
     }
   }
   $('slotNote').innerHTML = target === 'gun'
-    ? 'GlovesTan3 uses <b>Idle</b> while holding, <b>Fore / Support</b> on the foregrip (or, on guns without one such as pistols, for the free hand gripping next to the shooting hand), and blends <b>Fire start → end</b> with trigger pull. <b>Mag release</b> plays briefly when the magazine is ejected with the button.'
+    ? 'GlovesTan3 uses <b>Idle</b> while holding, <b>Fore / Support</b> on the foregrip (or, on guns without one such as pistols, for the free hand gripping next to the shooting hand), and blends <b>Fire start → end</b> with trigger pull. <b>Mag release</b> plays briefly when the magazine is ejected with the button. <b>Slide release</b> plays briefly when the slide (or a rifle's bolt) is sent home from lock-back with the release button.'
+    : target === 'mag' && curVar()
+      ? 'Used instead of the shared magazine poses while holding this magazine (its item IDs are below). A slot left empty uses the shared pose. <b>Inserting</b> is used while pushing the magazine in (needs the 6FingerReload mod). <b>Retention</b> is used while a second magazine is palmed in the same hand.'
     : target === 'mag'
-      ? 'Used while holding any magazine that matches the item IDs or magazine types below, including when you pull it out of the gun. <b>Retention</b> is used while a second magazine is palmed in the same hand (a retention reload; needs Mag palming on in H3VR\x27s options). Where the palmed magazine sits is set in the VR editor (Adjust: palmed mag).'
+      ? 'Used while holding any magazine that matches the item IDs or magazine types below, including when you pull it out of the gun. <b>Inserting</b> (optional, needs the 6FingerReload mod) is used while you push the magazine into the magwell, e.g. the palm flat on the base to seat it. <b>Retention</b> is used while a second magazine is palmed in the same hand (a retention reload; needs Mag palming on in H3VR\x27s options). Where the palmed magazine sits is set in the VR editor (Adjust: palmed mag). A magazine held differently (e.g. a drum) can have poses of its own: pick <b>+ Separate poses for one magazine</b> above.'
       : 'Used while this part is grabbed. The pose is stored relative to the part, so the hand travels with it as you rack (axes show the part\'s frame).';
   const slotName = target === 'gun' ? SLOT_ROWS.find(r => activeSlot.startsWith(r[0]))[1] : target === 'mag' ? MAG_ROWS.find(r => activeSlot.startsWith(r[0]))[1] : 'Grabbing';
   $('hudSlot').textContent = `${targetLabel()} · ${slotName} · ${SIDE(activeSlot) === 'L' ? 'Left' : 'Right'} hand${dict[activeSlot] ? '' : ' (empty: showing rest pose)'}`;
@@ -1488,7 +1543,8 @@ function refreshFields() {
   $('pTrigger').checked = project.hasTrigger !== false;
   if (project.bridgePort) $('gPort').value = project.bridgePort;
   $('mTypes').value = project.mag.magTypes || '';
-  $('syncRepo').value = project.syncRepo || 'LionHeartChiptuner/PoseKit-Poses';
+  $('syncRepo').value = project.syncRepo || DEFAULT_SYNC_REPO;
+  if (game.connected && parseRepo($('syncRepo').value) !== forkState.asked) loadForks(); // another project's repository
   $('mIds').value = project.mag.itemIds || '';
   const isDefault = project.rig.L.source === 'default' || project.rig.R.source === 'default';
   $('rigNote').classList.toggle('hidden', !isDefault);
@@ -1638,13 +1694,22 @@ function buildPoseSet() {
     .map(p => ({ name: p.name, path: p.path, type: p.type, poses: exportSlots(p.poses, ['IdleL', 'IdleR']) }))
     .filter(p => p.poses.length);
   const magPoses = exportSlots(project.mag.poses, MAG_SLOTS);
-  const magazine = { itemIds: splitList(project.mag.itemIds), magazineTypes: splitList(project.mag.magTypes), poses: magPoses, palmed: project.mag.palmed || [] };
+  const variants = project.mag.variants.map(v => ({ name: v.name || '', itemIds: splitList(v.itemIds), poses: exportSlots(v.poses, MAG_SLOTS), palmed: v.palmed || [] }));
+  const badVar = variants.findIndex(v => v.poses.length && !v.itemIds.length);
+  if (badVar >= 0) return { error: 'Add the item ID of the magazine these separate poses are for', focus: 'mvIds', magVar: badVar };
+  const magazine = {
+    itemIds: splitList(project.mag.itemIds), magazineTypes: splitList(project.mag.magTypes), poses: magPoses, palmed: project.mag.palmed || [],
+    // A variant that's still an untouched copy of the shared poses is left out.
+    variants: variants.filter(v => v.itemIds.length && (v.poses.length || v.palmed.length)
+      && !(JSON.stringify(v.poses) === JSON.stringify(magPoses) && JSON.stringify(v.palmed) === JSON.stringify(project.mag.palmed || []))),
+  };
+  const varPoses = magazine.variants.reduce((n, v) => n + v.poses.length, 0);
   const pumpPoses = exportSlots(project.pump.poses, ['IdleL', 'IdleR']);
-  const total = poses.length + parts.reduce((n, p) => n + p.poses.length, 0) + magPoses.length + pumpPoses.length;
+  const total = poses.length + parts.reduce((n, p) => n + p.poses.length, 0) + magPoses.length + varPoses + pumpPoses.length;
   if (!total) return { error: 'Nothing to send yet: pose at least one slot' };
   const ids = splitList(project.itemIds), names = splitList(project.objectNames);
   if ((poses.length || parts.length || pumpPoses.length) && !ids.length && !names.length) return { error: 'Add an item ID or object name so the loader knows which gun to use', focus: 'pIds' };
-  if (magPoses.length && !magazine.itemIds.length && !magazine.magazineTypes.length) {
+  if ((magPoses.length || varPoses) && !magazine.itemIds.length && !magazine.magazineTypes.length && !magazine.variants.length) {
     return { error: 'Add a magazine type or item ID so the loader knows which magazines to use', focus: 'mTypes' };
   }
   const set = {
@@ -1657,7 +1722,8 @@ function buildPoseSet() {
     poses, parts, magazine,
     pump: { poses: pumpPoses },
   };
-  const bits = [poses.length && `${poses.length} gun`, parts.length && `${parts.length} part`, pumpPoses.length && `${pumpPoses.length} pump`, magPoses.length && `${magPoses.length} magazine`].filter(Boolean);
+  const bits = [poses.length && `${poses.length} gun`, parts.length && `${parts.length} part`, pumpPoses.length && `${pumpPoses.length} pump`, magPoses.length && `${magPoses.length} magazine`,
+    varPoses && `${varPoses} for ${magazine.variants.length} particular magazine${magazine.variants.length > 1 ? 's' : ''}`].filter(Boolean);
   return { set, summary: bits.join(', ') + ' pose(s)' };
 }
 function defaultRigWarning() {
@@ -1665,7 +1731,7 @@ function defaultRigWarning() {
 }
 function exportForGame() {
   const b = buildPoseSet();
-  if (b.error) { toast(b.error); if (b.focus === 'mTypes') setTarget('mag'); if (b.focus) $(b.focus).focus(); return; }
+  if (b.error) { toast(b.error); if (b.focus === 'mTypes') setTarget('mag'); if (b.focus === 'mvIds') { setTarget('mag', true); selectMagVar(b.magVar); } if (b.focus) $(b.focus).focus(); return; }
   if (defaultRigWarning() && !confirm('At least one hand still uses the default rig, so its poses will not line up in game. Export anyway?')) return;
   download(fileSafe(b.set.name) + '.json', b.set);
   toast(`Exported ${b.summary}. Put the file in BepInEx/config/GlovesTan3Poses`);
@@ -1719,6 +1785,16 @@ async function importData(d, fname) {
         if (Array.isArray(d.magazine.palmed)) project.mag.palmed = d.magazine.palmed; // palmed-magazine placement, set in the VR editor
         if (!project.mag.itemIds) project.mag.itemIds = (d.magazine.itemIds || []).join(', ');
         if (!project.mag.magTypes) project.mag.magTypes = (d.magazine.magazineTypes || []).join(', ');
+        for (const fv of d.magazine.variants || []) {
+          const ids = (fv.itemIds || []).filter(Boolean);
+          if (!ids.length) continue;
+          let i = findMagVar(ids[0]);
+          if (i < 0) { project.mag.variants.push({ itemIds: ids.join(', '), name: fv.name || '', geo: null, poses: {}, palmed: [] }); i = project.mag.variants.length - 1; }
+          const v = project.mag.variants[i];
+          load(v.poses, fv.poses, MAG_SLOTS);
+          if (Array.isArray(fv.palmed)) v.palmed = fv.palmed;
+          if (!v.name) v.name = fv.name || '';
+        }
       }
       if (!n) throw new Error('no slots match the current rig. Import the rig first');
       if (project.geo) setGunGeo(project.geo); // pump-action gun: moves Foregrip poses into Pump
@@ -1748,8 +1824,16 @@ function importCapture(c, fname) {
     $('capSlot').innerHTML = targetSlots(capTarget).filter(s => SIDE(s) === side).map(s => `<option>${esc(s)}</option>`).join('');
     $('capSlot').value = (c.onForegrip && capTarget === 'gun' ? 'Fore' : c.isMagazine && c.magPalmed ? 'Retain' : 'Idle') + side;
     $('capGeo').checked = !!c.geo;
+    // A magazine's capture goes to the poses that magazine uses: its own separate poses if it has them (or the
+    // selected separate poses have no item ID yet), else the shared ones.
+    let capVar = -1;
+    if (c.isMagazine) {
+      capVar = findMagVar(c.itemId);
+      if (capVar < 0 && curVar() && !splitList(curVar().itemIds).length) capVar = magVar;
+    }
     const matchList = c.isMagazine ? project.mag.itemIds : project.itemIds;
-    $('capMatch').checked = !!c.itemId && !splitList(matchList).includes(c.itemId) && !(c.isMagazine && splitList(project.mag.magTypes).includes(c.magazineType));
+    $('capMatch').checked = capVar < 0 && !!c.itemId && !splitList(matchList).includes(c.itemId) && !(c.isMagazine && splitList(project.mag.magTypes).includes(c.magazineType));
+    if (capVar >= 0) $('capInfo').textContent += ` · into ${varLabel(project.mag.variants[capVar])}'s own poses`;
     $('capMatchLbl').textContent = c.isMagazine ? 'Add its magazine type to this pose set' : 'Add its item ID to this pose set';
     const dlg = $('capDlg');
     dlg.onclose = () => {
@@ -1763,8 +1847,12 @@ function importCapture(c, fname) {
         const slot = $('capSlot').value;
         const useGeo = $('capGeo').checked && c.geo;
         if (capTarget === 'mag') {
-          if (useGeo) project.mag.geo = c.geo;
-          if ($('capMatch').checked) {
+          magVar = capVar;
+          const v = curVar();
+          if (v && !splitList(v.itemIds).length && c.itemId) v.itemIds = c.itemId;
+          if (useGeo) { if (v) v.geo = c.geo; else project.mag.geo = c.geo; }
+          if (c.itemId && !v) { project.mag.lastId = c.itemId; project.mag.lastName = ''; }
+          if (!v && $('capMatch').checked) {
             if (c.magazineType) project.mag.magTypes = [...new Set([...splitList(project.mag.magTypes), c.magazineType])].join(', ');
             else if (c.itemId) project.mag.itemIds = [...splitList(project.mag.itemIds), c.itemId].join(', ');
           }
@@ -1858,12 +1946,14 @@ function loadProject(d) {
   project = {
     ...base, ...d,
     rig: { ...base.rig, ...(d.rig || {}) }, curlFlip: { ...base.curlFlip, ...(d.curlFlip || {}) },
-    poses: d.poses || {}, parts: d.parts || [], mag: { ...base.mag, ...(d.mag || {}), poses: d.mag?.poses || {} },
+    poses: d.poses || {}, parts: d.parts || [],
+    mag: { ...base.mag, ...(d.mag || {}), poses: d.mag?.poses || {}, variants: (d.mag?.variants || []).map(v => ({ itemIds: '', name: '', geo: null, palmed: [], ...v, poses: v.poses || {} })) },
     pump: { ...base.pump, ...(d.pump || {}), poses: d.pump?.poses || {} },
   };
   setRig('L', project.rig.L); setRig('R', project.rig.R);
   rebuildHands();
   target = 'gun';
+  magVar = -1;
   if (project.geo) setGunGeo(project.geo); // also drops parts left over from another gun
   setTarget('gun', true);
   buildGeo(); refreshAll();
@@ -1892,6 +1982,18 @@ function applyModel(m) {
   if (!m.geo) throw new Error('model file has no geometry');
   let idNote = '';
   if (m.isMagazine) {
+    const vi = findMagVar(m.itemId);
+    if (vi >= 0) {
+      // A magazine with poses of its own: show its model while editing them.
+      project.mag.variants[vi].geo = m.geo;
+      if (!project.mag.variants[vi].name) project.mag.variants[vi].name = m.name || '';
+      magVar = vi;
+      setTarget('mag', true);
+      buildGeo(); frameGun(); refreshAll(); persist();
+      return toast(`Loaded ${m.name || m.itemId} for its own poses`);
+    }
+    magVar = -1;
+    project.mag.lastId = m.itemId || ''; project.mag.lastName = m.name || '';
     project.mag.geo = m.geo;
     project.mag.name = m.name || m.itemId || '';
     if (m.magazineType && !splitList(project.mag.magTypes).length && !splitList(project.mag.itemIds).length) project.mag.magTypes = m.magazineType;
@@ -1952,6 +2054,7 @@ async function connectGame() {
     $('gCat').innerHTML = '<option value="">All categories</option>' + cats.map(c => `<option${c === 'Firearm' ? ' selected' : ''}>${esc(c)}</option>`).join('');
     $('gPanel').classList.remove('hidden');
     renderGameList();
+    loadForks(); // in the background: the game link doesn't wait for GitHub
     refreshTargets();
     ghost.last = '';
     scheduleGhost();
@@ -2016,7 +2119,7 @@ function describeLive(r) {
 // Send to game: apply now and save the pose set into the game's pose folder.
 async function sendToGame() {
   const b = buildPoseSet();
-  if (b.error) { toast(b.error); if (b.focus === 'mTypes') setTarget('mag'); if (b.focus) $(b.focus).focus(); return; }
+  if (b.error) { toast(b.error); if (b.focus === 'mTypes') setTarget('mag'); if (b.focus === 'mvIds') { setTarget('mag', true); selectMagVar(b.magVar); } if (b.focus) $(b.focus).focus(); return; }
   if (defaultRigWarning() && !confirm('At least one hand still uses the default rig, so its poses will not line up in game. Send anyway?')) return;
   $('btnSend').disabled = true;
   try {
@@ -2058,7 +2161,7 @@ async function pushGhost() {
   if (ghost.inFlight) { ghost.dirty = true; return; }
   const b = buildPoseSet();
   if (b.error) return; // nothing posed yet, or no item ID: no ghost to show
-  const body = { format: 'gt3ghost', target, slot: activeSlot, set: b.set };
+  const body = { format: 'gt3ghost', target, slot: activeSlot, set: b.set, magId: target === 'mag' && curVar() ? splitList(curVar().itemIds)[0] || '' : '' };
   const sig = JSON.stringify(body);
   if (sig === ghost.last) return;
   ghost.inFlight = true;
@@ -2082,7 +2185,7 @@ $('freezeOn').onchange = async () => {
 
 // ---------- Sync with GitHub repo: download the pose files in a public repository's main folder.
 // Read-only: the browser fetches from GitHub, then each pose set goes to the game like "Send to game".
-const DEFAULT_SYNC_REPO = 'LionHeartChiptuner/PoseKit-Poses';
+const DEFAULT_SYNC_REPO = 'LionHeartChiptuner/PoseKit-Content';
 function setSyncStatus(text, ok) {
   $('syncStatus').textContent = text;
   $('syncStatus').style.color = ok ? 'var(--ok)' : (ok === false ? 'var(--warn)' : '');
@@ -2103,15 +2206,223 @@ async function githubJson(url) {
   try { res = await fetch(url, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' }); }
   catch { throw new Error('Could not reach GitHub. Check your internet connection.'); }
   const data = await res.json().catch(() => null);
-  if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') {
+  if ((res.status === 403 || res.status === 429) && res.headers.get('x-ratelimit-remaining') === '0') {
     const reset = +res.headers.get('x-ratelimit-reset');
-    throw new Error(`GitHub's download limit for this hour is used up${reset ? '; try again after ' + new Date(reset * 1000).toLocaleTimeString() : ''}.`);
+    const err = new Error(`GitHub's download limit for this hour is used up${reset ? '; try again after ' + new Date(reset * 1000).toLocaleTimeString() : ''}.`);
+    err.rateLimited = true;
+    throw err;
   }
   if (res.status === 404) throw new Error(data?.message === 'This repository is empty.' ? 'The repository has no files yet.' : 'Repository not found (it must be public).');
   if (!res.ok) throw new Error(data?.message || `GitHub answered ${res.status}`);
   return data;
 }
 let syncRows = [];
+
+// ---------- forks of the repository
+// Finds every public fork (and forks of forks) and indexes the pose files each one added or changed itself on its
+// default branch. Comparing file lists wouldn't do: a fork that is merely behind would appear to "add" whatever main
+// has since removed or edited. GitHub's compare gives the fork's own changes since it split off; those that main
+// already has (same blob) are dropped. GitHub allows 60 anonymous requests an hour, so:
+//  * the index is reused for FORK_TTL, and a fork's comparison until that fork is pushed to again;
+//  * a fork never pushed to after it was made needs no request at all;
+//  * at most FORK_COMPARE_MAX forks are compared per search, newest first (Refresh continues with the rest).
+const FORK_STORE = 'gt3posekit.forks.v1';
+const FORK_TTL = 15 * 60 * 1000, FORK_COMPARE_MAX = 20, FORK_LISTS_MAX = 8;
+const NOT_POSES = /^(rig|glove|empty-hand)\.json$/i;
+let forkState = { asked: '', forks: [], job: 0 };
+
+function readForkStore() {
+  try {
+    const s = JSON.parse(localStorage.getItem(FORK_STORE) || 'null');
+    if (s?.index && s?.compared) return s;
+  } catch { /* unavailable or damaged: start again */ }
+  return { index: {}, compared: {} };
+}
+function writeForkStore(s) {
+  try { localStorage.setItem(FORK_STORE, JSON.stringify(s)); } catch { /* storage unavailable: just no cache */ }
+}
+const urlPath = s => String(s).split('/').map(encodeURIComponent).join('/');
+const isPoseFile = path => /^[^/]+\.json$/i.test(path) && !NOT_POSES.test(path); // main folder only, like the main sync
+
+async function forkNetworkRoot(repo) {
+  let info = await githubJson(`https://api.github.com/repos/${repo}`);
+  if (info.fork && info.source) info = info.source; // given a fork: index the whole family
+  return { name: info.full_name, owner: info.owner.login, branch: info.default_branch };
+}
+async function listForks(root) {
+  const forks = [], queue = [{ name: root.name, page: 1 }];
+  let requests = 0;
+  while (queue.length && requests < FORK_LISTS_MAX) {
+    const { name, page } = queue.shift();
+    requests++;
+    const list = await githubJson(`https://api.github.com/repos/${name}/forks?per_page=100&sort=newest&page=${page}`);
+    for (const f of list) {
+      if (f.private) continue;
+      forks.push({ name: f.full_name, owner: f.owner.login, branch: f.default_branch, pushed: f.pushed_at, created: f.created_at });
+      if (f.forks_count > 0) queue.push({ name: f.full_name, page: 1 });
+    }
+    if (list.length === 100) queue.unshift({ name, page: page + 1 });
+  }
+  forks.sort((a, b) => Date.parse(b.pushed) - Date.parse(a.pushed));
+  return { forks, more: queue.length > 0 };
+}
+async function mainBlobs(root) {
+  const tree = await githubJson(`https://api.github.com/repos/${root.name}/git/trees/${encodeURIComponent(root.branch)}`);
+  const files = tree.tree.filter(t => t.type === 'blob');
+  return { names: new Set(files.map(t => t.path.toLowerCase())), shas: new Set(files.map(t => t.sha)) };
+}
+async function compareFork(root, fork) {
+  const c = await githubJson(`https://api.github.com/repos/${root.name}/compare/${urlPath(root.branch)}...${encodeURIComponent(fork.owner)}:${urlPath(fork.branch)}?per_page=1`);
+  const changed = (c.files || []).filter(f => f.status !== 'removed' && isPoseFile(f.filename));
+  return {
+    ref: changed.length ? new URL(changed[0].contents_url).searchParams.get('ref') : '', // the exact commit compared
+    files: changed.map(f => [f.filename, f.sha]),
+    capped: (c.files || []).length >= 300, // GitHub lists no more than this
+  };
+}
+function countOwnFiles(compared, main) {
+  const own = compared.files.filter(([, sha]) => !main.shas.has(sha));
+  const added = own.filter(([name]) => !main.names.has(name.toLowerCase())).length;
+  return { own, added, changed: own.length - added };
+}
+async function buildForkIndex(repo, store, onProgress) {
+  const root = await forkNetworkRoot(repo);
+  const { forks, more } = await listForks(root);
+  const todo = [];
+  for (const f of forks) {
+    if (Date.parse(f.pushed) <= Date.parse(f.created)) { f.state = 'untouched'; continue; } // never pushed to
+    const known = store.compared[`${root.name}|${f.name}`];
+    if (known?.pushed === f.pushed) f.compared = known;
+    else todo.push(f);
+  }
+  let note = more ? 'There are more forks than could be listed.' : '', requests = 0;
+  for (const f of todo) {
+    if (requests >= FORK_COMPARE_MAX) { note = 'Press Refresh to check the remaining forks.'; break; }
+    requests++;
+    onProgress(`Checking fork ${requests} of ${todo.length}: ${f.name}…`);
+    try {
+      f.compared = { ...await compareFork(root, f), pushed: f.pushed };
+      store.compared[`${root.name}|${f.name}`] = f.compared;
+      writeForkStore(store); // keep what's done, even if the limit is hit next
+    } catch (e) {
+      if (e.rateLimited) { note = e.message; break; }
+      f.state = 'failed';
+    }
+  }
+  let main = null;
+  if (forks.some(f => f.compared?.files.length)) {
+    try { main = await mainBlobs(root); }
+    catch (e) { note = e.message; }
+  }
+  for (const f of forks) {
+    const c = f.compared;
+    delete f.compared;
+    if (f.state) continue;
+    if (!c || (c.files.length && !main)) { f.state = 'unchecked'; continue; }
+    f.state = 'checked';
+    f.capped = c.capped;
+    f.added = f.changed = 0;
+    if (c.files.length) ({ added: f.added, changed: f.changed } = countOwnFiles(c, main));
+  }
+  return { root, forks, note, at: Date.now() };
+}
+
+function forkLabel(f) {
+  if (f.state === 'untouched') return `${f.name} · no changes`;
+  if (f.state === 'failed') return `${f.name} · could not be compared`;
+  if (f.state === 'unchecked') return `${f.name} · not checked yet`;
+  const bits = [];
+  if (f.added) bits.push(`${f.added} new`);
+  if (f.changed) bits.push(`${f.changed} changed`);
+  if (!bits.length) return `${f.name} · nothing main doesn't have`;
+  return `${f.name} · ${bits.join(', ')}${f.capped ? ' (300+)' : ''} · updated ${new Date(f.pushed).toLocaleDateString()}`;
+}
+const forkHasPoses = f => f.state === 'checked' && f.added + f.changed > 0;
+function selectedFork() { return forkState.forks.find(f => f.name === $('forkSel').value) || null; }
+function showForkChoice() {
+  const f = selectedFork();
+  $('forkSel').title = f ? f.name : 'Main repository';
+  $('btnSyncRepo').textContent = f ? 'Sync poses from this fork' : 'Sync with GitHub repo';
+  $('btnSyncRepo').title = f
+    ? `Review and download the poses ${f.name} added or changed`
+    : "Download the latest pose files from the repository's main folder into the game";
+}
+function renderForks() {
+  const sel = $('forkSel'), was = sel.value;
+  sel.replaceChildren(new Option('Main repository', ''));
+  // Names are other people's: Option() and label set text, never HTML.
+  const group = (label, forks, selectable) => {
+    if (!forks.length) return;
+    const g = document.createElement('optgroup');
+    g.label = label;
+    for (const f of forks) {
+      const o = new Option(forkLabel(f), f.name);
+      o.disabled = !selectable;
+      g.append(o);
+    }
+    sel.append(g);
+  };
+  const { forks } = forkState;
+  group('Forks with their own poses', forks.filter(forkHasPoses), true);
+  group('Not checked', forks.filter(f => f.state === 'unchecked' || f.state === 'failed'), true);
+  group('Nothing to sync', forks.filter(f => f.state === 'untouched' || (f.state === 'checked' && !forkHasPoses(f))), false);
+  sel.value = [...sel.options].some(o => o.value === was && !o.disabled) ? was : '';
+  showForkChoice();
+}
+async function loadForks(force) {
+  const repo = parseRepo($('syncRepo').value);
+  const job = ++forkState.job; // a newer search replaces this one
+  const current = () => job === forkState.job;
+  const status = text => { if (current()) $('forkStatus').textContent = text; };
+  if (repo !== forkState.asked) {
+    forkState.asked = repo;
+    forkState.forks = [];
+    forkState.root = null;
+    $('forkSel').value = '';
+    renderForks();
+  }
+  if (!repo) { $('btnForks').disabled = false; status('Enter a repository as owner/name to find its forks.'); return; }
+  const store = readForkStore();
+  let index = store.index[repo];
+  $('btnForks').disabled = true;
+  try {
+    if (force || !index || !(Date.now() - index.at < FORK_TTL)) {
+      status('Searching GitHub for forks…');
+      index = await buildForkIndex(repo, store, status);
+      store.index[repo] = index;
+      writeForkStore(store);
+    }
+    if (!current()) return;
+    forkState.forks = index.forks;
+    forkState.root = index.root;
+    renderForks();
+    const n = index.forks.length, withPoses = index.forks.filter(forkHasPoses).length;
+    const soFar = index.forks.some(f => f.state === 'unchecked' || f.state === 'failed') ? ' so far' : '';
+    status((n ? `${n} fork${n === 1 ? '' : 's'} of ${index.root.name}; ${withPoses} with poses of ${withPoses === 1 ? 'its' : 'their'} own${soFar}.` : `${index.root.name} has no public forks.`)
+      + (index.note ? ' ' + index.note : ''));
+  } catch (e) {
+    status('Could not search forks: ' + e.message);
+  } finally {
+    if (current()) $('btnForks').disabled = false;
+  }
+}
+// The chosen fork's own pose files, looked up fresh when syncing and pinned to the commit that was compared.
+async function listForkFiles(root, fork) {
+  const compared = await compareFork(root, fork);
+  const { own } = compared.files.length ? countOwnFiles(compared, await mainBlobs(root)) : { own: [] };
+  if (!own.length) throw new Error(`${fork.name} has no poses that ${root.name} doesn't already have. Press Refresh to update the list.`);
+  return own.map(([name]) => ({
+    name,
+    download_url: `https://raw.githubusercontent.com/${fork.name}/${compared.ref}/${encodeURIComponent(name)}`,
+    html_url: `https://github.com/${fork.name}`,
+  }));
+}
+// The file the game saves a set as. Windows ignores case, so "akm" from a fork would overwrite your "AKM".
+function savedFileName(key) {
+  let name = key.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+  if (NOT_POSES.test(name + '.json')) name = 'poses-' + name;
+  return (name + '.json').toLowerCase();
+}
 // Pose files in the main folder of the default branch.
 async function listMainFiles(repo) {
   const listing = await githubJson(`https://api.github.com/repos/${repo}/contents/`);
@@ -2143,16 +2454,19 @@ async function listPullRequestFiles(repo) {
   if (!out.length) throw new Error(`None of the ${pulls.length} open pull request(s) in ${repo} add or change pose files.`);
   return out;
 }
-async function syncWithRepo(fromPRs) {
+async function syncWithRepo(fromPRs, fork) {
   const repo = parseRepo($('syncRepo').value);
   if (!repo) { toast('Enter the repository as owner/name, e.g. ' + DEFAULT_SYNC_REPO); $('syncRepo').focus(); return; }
   if (!game.connected) { toast('Connect to the game first: synced poses are saved into the game\'s pose folder'); return; }
+  // The box changed under the list (typed, or another project loaded): that fork belongs to the old repository.
+  if (fork && repo !== forkState.asked) { loadForks(); setSyncStatus('The repository changed, so its forks are being searched again. Nothing was synced.', false); return; }
   project.syncRepo = repo; persist();
+  const root = forkState.root;
   $('btnSyncRepo').disabled = $('btnSyncPRs').disabled = true;
   try {
-    setSyncStatus(`Reading ${repo}${fromPRs ? ' pull requests' : ''}…`);
+    setSyncStatus(`Reading ${fork ? fork.name : repo}${fromPRs ? ' pull requests' : ''}…`);
     let files;
-    try { files = fromPRs ? await listPullRequestFiles(repo) : await listMainFiles(repo); }
+    try { files = fork ? await listForkFiles(root, fork) : fromPRs ? await listPullRequestFiles(repo) : await listMainFiles(repo); }
     catch (e) { setSyncStatus(e.message, false); return; }
     setSyncStatus(`Downloading ${files.length} file(s)…`);
     const local = (await gameGet('/posesets')).sets || [];
@@ -2169,20 +2483,23 @@ async function syncWithRepo(fromPRs) {
         if (!row.key) throw new Error('pose set has no name or item ID');
         const ids = (set.match?.itemIds || []).map(s => s.toLowerCase());
         // Replaces a local set when it has the same identity or covers the same guns.
-        row.replaces = local.filter(l => l.key === row.key || (l.itemIds || []).some(id => ids.includes(id.toLowerCase())));
+        row.replaces = local.filter(l => l.key === row.key || (l.itemIds || []).some(id => ids.includes(id.toLowerCase()))
+          || (l.file || '').toLowerCase() === savedFileName(row.key));
         row.guns = set.match?.itemIds || [];
         row.on = !row.replaces.length;
         row.joints = set.jointCount;
       } catch (e) { row.error = e.message; }
       return row;
     }));
-    showSyncDialog(repo, fromPRs);
+    showSyncDialog(fork ? fork.name : repo, fromPRs, fork);
   } catch (e) { setSyncStatus(e.message, false); toast(e.message); }
   finally { $('btnSyncRepo').disabled = $('btnSyncPRs').disabled = false; }
 }
-function showSyncDialog(repo, fromPRs) {
+function showSyncDialog(repo, fromPRs, fork) {
   const ok = syncRows.filter(r => !r.error);
-  $('syncInfo').textContent = fromPRs
+  $('syncInfo').textContent = fork
+    ? `${ok.length} pose set(s) that the fork ${repo} added or changed. They're that person's work and haven't been reviewed for the main repository. New ones are ticked. Ones that would replace a pose set you already have are not: tick them to replace yours.`
+    : fromPRs
     ? `${ok.length} test pose set(s) from open pull requests in ${repo}. These aren't merged yet, so they may change. New ones are ticked. Ones that would replace a pose set you already have are not: tick them to replace yours.`
     : `${ok.length} pose set(s) in ${repo}. New ones are ticked. Ones that would replace a pose set you already have are not: tick them to replace yours.`;
   const box = $('syncList');
@@ -2232,9 +2549,15 @@ function showSyncDialog(repo, fromPRs) {
   };
   dlg.showModal();
 }
-$('btnSyncRepo').onclick = () => syncWithRepo(false);
+$('btnSyncRepo').onclick = () => syncWithRepo(false, selectedFork());
+$('btnForks').onclick = () => loadForks(true);
+$('forkSel').onchange = showForkChoice;
 $('btnSyncPRs').onclick = () => syncWithRepo(true);
-$('syncRepo').addEventListener('change', () => { const r = parseRepo($('syncRepo').value); if (r) { project.syncRepo = r; persist(); } });
+$('syncRepo').addEventListener('change', () => {
+  const r = parseRepo($('syncRepo').value);
+  if (r) { project.syncRepo = r; persist(); }
+  if (game.connected) loadForks();
+});
 $('liveSync').onchange = () => {
   if ($('liveSync').checked) {
     if (defaultRigWarning()) toast('Heads up: the default rig is loaded, so poses will not line up in game until you Get rig.');
@@ -2302,10 +2625,30 @@ $('btnCopy').onclick = () => {
 $('targetSel').onchange = () => setTarget($('targetSel').value);
 $('mTypes').addEventListener('input', () => { project.mag.magTypes = $('mTypes').value; persist(); });
 $('mIds').addEventListener('input', () => { project.mag.itemIds = $('mIds').value; persist(); });
-$('btnLoadMag').onclick = async () => {
-  const id = project.compatMags?.[0];
+$('magModelSel').onchange = async () => {
+  const id = $('magModelSel').value;
+  $('magModelSel').value = '';
   if (!id) return;
   try { applyModel(await gameGet('/model?id=' + encodeURIComponent(id))); } catch (e) { toast(e.message); }
+};
+$('magVarSel').onchange = () => {
+  const val = $('magVarSel').value;
+  if (val !== 'new') return selectMagVar(+val);
+  // Default to the magazine whose model or capture was loaded last, unless it already has its own poses.
+  const id = project.mag.lastId && findMagVar(project.mag.lastId) < 0 && project.mag.lastId;
+  const i = addMagVar(id || '', id ? project.mag.lastName : '', id && project.mag.geo ? project.mag.geo : null);
+  selectMagVar(i);
+  if (!id) { $('mvIds').focus(); toast('Enter the magazine\x27s item ID, or capture it in game'); }
+  else toast(`Separate poses for ${varLabel(project.mag.variants[i])}: a copy of the shared poses to start from`);
+};
+$('mvIds').addEventListener('input', () => { const v = curVar(); if (v) { v.itemIds = $('mvIds').value; persist(); } });
+$('mvIds').addEventListener('change', () => refreshAll());
+$('btnDelVar').onclick = () => {
+  const v = curVar();
+  if (!v || !confirm(`Remove the separate poses for ${varLabel(v)}? It will use the shared magazine poses.`)) return;
+  project.mag.variants.splice(magVar, 1);
+  undoStack.length = 0; // undo entries point at variants by position
+  selectMagVar(-1);
 };
 $('btnMirror').onclick = () => {
   const src = OTHER(activeSlot);

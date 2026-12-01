@@ -25,3 +25,12 @@ UPDATE 0.1.3
 
 Improved In-Game editor, Two Handed pistol support and mag release button pose
 
+
+
+UPDATE 0.2.2
+
+Security fix for the editor, please update. The browser editor now has to be opened from the game (Open editor button). New dropdown in the editor to sync poses from forks of the repo. Magazine poses now follow the gun you use them with, and a drum (or any magazine) can have its own pose separate from the rest of its type. New config options to make Take and Hold and Supply Raid spawn only guns that have poses. Posed magazines, knives and other non-gun items snap to their grip again instead of GlovesTan3's free grab. New Slide release pose, and an optional Inserting pose for magazines when reloading with the 6FingerReload mod (the hand also follows the magazine in). Multiplayer glove sharing has been removed and will be its own mod
+
+UPDATE 0.2.0
+
+Empty hand poses and gestures, retention reload pose, glove skins (including skins from other mods in a GlovesTanSkins folder), freeze gun, test pose sync from pull requests, and a fix for the gloves not spawning when pressed too early

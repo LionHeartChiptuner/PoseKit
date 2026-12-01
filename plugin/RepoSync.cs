@@ -49,11 +49,21 @@ namespace GT3PoseKit
         void BindRepoConfig()
         {
             _repoCheck = Config.Bind("Pose repo", "CheckOnStart", true, "When the game starts, check the GitHub pose repository for new or updated poses and ask in game whether to sync them. Download only.");
-            _repoName = Config.Bind("Pose repo", "Repo", "LionHeartChiptuner/PoseKit-Poses", "GitHub repository (owner/name) whose main folder holds the pose files.");
+            _repoName = Config.Bind("Pose repo", "Repo", RepoNew, "GitHub repository (owner/name) whose main folder holds the pose files.");
+        }
+
+        // The pose repository was renamed. GitHub redirects the old name, but the old Unity web client may not follow
+        // that, so the old name (still in existing config files) is read as the new one, and its sync history kept.
+        const string RepoOld = "LionHeartChiptuner/PoseKit-Poses", RepoNew = "LionHeartChiptuner/PoseKit-Content";
+        static string CanonicalRepo(string repo)
+        {
+            return string.Equals(repo, RepoOld, StringComparison.OrdinalIgnoreCase) ? RepoNew : repo;
         }
 
         void Start()
         {
+            try { InstallPosedOnlySr(); }
+            catch (Exception e) { Logger.LogWarning("Posed weapons only (Supply Raid) unavailable: " + e.Message); }
             if (_repoCheck != null && _repoCheck.Value) StartCoroutine(CheckRepo());
         }
 
@@ -61,7 +71,7 @@ namespace GT3PoseKit
 
         IEnumerator CheckRepo()
         {
-            string repo = (_repoName.Value ?? "").Trim().Trim('/');
+            string repo = CanonicalRepo((_repoName.Value ?? "").Trim().Trim('/'));
             if (repo.IndexOf('/') <= 0) { Logger.LogWarning("Pose repo: '" + repo + "' is not owner/name, skipping the update check"); yield break; }
 
             var listingReq = new Fetched();
@@ -82,7 +92,9 @@ namespace GT3PoseKit
                 if (entry == null || entry.type != "file" || string.IsNullOrEmpty(entry.download_url)) continue;
                 if (!entry.name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
                 var known = _repoState.files.Find(f => f.name == entry.name);
-                if (known != null && known.sha == entry.sha) continue; // nothing new since the last sync or skip
+                // Nothing new since the last sync or skip, unless the file it synced to has gone missing.
+                if (known != null && known.sha == entry.sha
+                    && (string.IsNullOrEmpty(known.localFile) || File.Exists(Path.Combine(_dir, known.localFile)))) continue;
 
                 var fileReq = new Fetched();
                 yield return StartCoroutine(Fetch(entry.download_url, fileReq));
@@ -100,6 +112,9 @@ namespace GT3PoseKit
                 {
                     if (l.Value == null) continue;
                     if (SetKey(l.Value) != key && !SharesKeys(l.Value, set)) continue;
+                    // Two repo files can list the same item ID (a .357 and a .50 set both covering one gun): a local
+                    // file synced from a different file still in the repo is its own pose set, not your version of this one.
+                    if (SetKey(l.Value) != key && SyncedFromOtherRepoFile(l.Key, entry.name, listing.items)) continue;
                     up.overlapping.Add(l.Key);
                     if (JsonUtility.ToJson(l.Value) == normalised) identical = true;
                 }
@@ -192,11 +207,9 @@ namespace GT3PoseKit
                     // Set your own versions aside first (never deleted), so the repo set is the only one for that gun.
                     foreach (var name in up.overlapping)
                     {
-                        if (up.conflict)
-                        {
-                            if (backup == null) { backup = Path.Combine(_dir, Path.Combine("backup", DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"))); Directory.CreateDirectory(backup); }
-                            File.Copy(Path.Combine(_dir, name), Path.Combine(backup, name), true);
-                        }
+                        // Always kept in backup/, also when it was an unchanged repo copy, so nothing is lost if a match was wrong.
+                        if (backup == null) { backup = Path.Combine(_dir, Path.Combine("backup", DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"))); Directory.CreateDirectory(backup); }
+                        File.Copy(Path.Combine(_dir, name), Path.Combine(backup, name), true);
                         if (!name.Equals(target, StringComparison.OrdinalIgnoreCase)) File.Delete(Path.Combine(_dir, name));
                     }
                     if (up.overlapping.Count > 0) UnregisterSet(up.overlapping);
@@ -212,7 +225,7 @@ namespace GT3PoseKit
             var sb = new StringBuilder("Synced: " + added + " new, " + updated + " updated.");
             if (kept > 0) sb.Append("\nKept your own poses for " + kept + " gun(s). Choose Sync + replace mine to take the repo's.");
             if (failed > 0) sb.Append("\n" + failed + " failed (see the BepInEx log).");
-            if (backup != null) sb.Append("\nYour replaced poses were backed up to\n" + backup);
+            if (backup != null) sb.Append("\nReplaced pose files were backed up to\n" + backup);
             Logger.LogMessage(sb.ToString());
             SetRepoPanel(sb.ToString(), kept > 0);
         }
@@ -227,10 +240,26 @@ namespace GT3PoseKit
         void SkipRepoUpdate()
         {
             // Remember these versions so they don't ask again; a later change in the repo will.
-            foreach (var up in _repoUpdates) MarkRepoFile(up.entry, null, null);
+            foreach (var up in _repoUpdates)
+            {
+                MarkRepoFile(up.entry, null, null);
+                // Skipped: don't offer it again until the repo changes it, even though it's not in the pose folder.
+                var f = _repoState.files.Find(x => x.name == up.entry.name);
+                if (f != null && (string.IsNullOrEmpty(f.localFile) || !File.Exists(Path.Combine(_dir, f.localFile)))) f.localFile = null;
+            }
             SaveRepoState();
             _repoUpdates.Clear();
             CloseRepoPanel();
+        }
+
+        bool SyncedFromOtherRepoFile(string localFile, string repoFile, RepoEntry[] listing)
+        {
+            foreach (var f in _repoState.files)
+            {
+                if (f == null || f.name == repoFile || !string.Equals(f.localFile, localFile, StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var e in listing) if (e != null && e.name == f.name) return true;
+            }
+            return false;
         }
 
         void MarkRepoFile(RepoEntry entry, string localFile, string localHash)
@@ -248,7 +277,7 @@ namespace GT3PoseKit
                 if (File.Exists(RepoStatePath))
                 {
                     var s = JsonUtility.FromJson<RepoState>(File.ReadAllText(RepoStatePath));
-                    if (s != null && s.repo == repo && s.files != null) return s;
+                    if (s != null && s.files != null && CanonicalRepo(s.repo) == repo) { s.repo = repo; return s; }
                 }
             }
             catch { }

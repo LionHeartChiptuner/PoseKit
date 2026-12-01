@@ -32,7 +32,7 @@ Everything can be done without leaving VR. Open the panel with the wrist menu bu
 
 | Row | Buttons |
 | --- | --- |
-| Target & slot | **◀ Target ▶**: Gun, then each grabbable part (slide, bolt, charging handle… racking parts first), then Magazine, then **Empty hand** (the glove when it holds nothing; see Empty hand). **◀ Slot ▶**: Idle / Foregrip / Fire start / Fire end, L and R (parts have Idle only; magazines have Idle and Retention). A `*` on the slot means it has a pose. |
+| Target & slot | **◀ Target ▶**: Gun, then each grabbable part (slide, bolt, charging handle… racking parts first), then Magazine (with an entry per magazine that can have poses of its own, see Magazines), then **Empty hand** (the glove when it holds nothing; see Empty hand). **◀ Slot ▶**: Idle / Foregrip / Fire start / Fire end, L and R (parts have Idle only; magazines have Idle and Retention). A `*` on the slot means it has a pose. |
 | Pose | **Capture hand** · **Reset** (neutral fingers) · **Copy Idle** · **Mirror L<>R** · **Clear slot** · **Undo** |
 | Presets | Open · Relaxed · Grip · Fist · Point · Trigger |
 | Finger | All (the four fingers) · Thumb · Index · Middle · Ring · Pinky |
@@ -105,7 +105,18 @@ When H3VR starts, PoseKit checks the same repository for pose files you don't ha
 * **Not now** asks again next time you start the game.
 * **Skip this update** doesn't ask again until the repo changes.
 
-Files that aren't pose sets (such as `rig.json`) are ignored. It only reads from GitHub. In `gt3posekit.loader.cfg` under `[Pose repo]`: `CheckOnStart` (default on) and `Repo` (default `LionHeartChiptuner/PoseKit-Poses`). What was last synced is remembered in `GlovesTan3Poses\repo-sync-state.dat`.
+Files that aren't pose sets (such as `rig.json`) are ignored. It only reads from GitHub. In `gt3posekit.loader.cfg` under `[Pose repo]`: `CheckOnStart` (default on) and `Repo` (default `LionHeartChiptuner/PoseKit-Content`; the repository's old name `PoseKit-Poses` still works). What was last synced is remembered in `GlovesTan3Poses\repo-sync-state.dat`.
+
+#### Forks
+
+The **Sync from** dropdown lists other people's copies (forks) of the repository in the box. It fills in by itself when the editor connects to the game, and again when you change the repository.
+
+* Forks with poses of their own come first, with how many are new and how many differ from main. They're counted from what that person changed, so a fork that's only out of date shows as having nothing to sync.
+* Pick a fork and press **Sync poses from this fork**. The usual review list opens with only that fork's poses. Ones that would replace yours aren't ticked.
+* A fork's poses haven't been reviewed for the main repository.
+* Forks of forks are included. Only each fork's default branch and main folder are read; use **Sync test poses** for work on other branches that has a pull request.
+* **Sync test poses** always uses the repository in the box, whatever the dropdown says.
+* GitHub allows 60 anonymous requests an hour, so the list is reused for 15 minutes and up to 20 forks are compared per search. **Refresh** searches again and carries on with any not checked yet.
 
 ### Ghost hands
 
@@ -139,6 +150,19 @@ How names are compared (item IDs and display names, best of both):
 | G17 ↔ G26, M4 ↔ M14, M1911 ↔ M1903, AK47 ↔ AK74 | ≤ 0.71 | no |
 
 There's also an optional in-game fallback, off by default: `[Auto copy] InGameFallback = true` in `gt3posekit.loader.cfg`. With it on, any gun without poses silently borrows the poses of the most similarly named gun that has them.
+
+## Posed weapons only (Take and Hold, Supply Raid)
+
+Turn these on to play with only the guns you have poses for. In `gt3posekit.loader.cfg` (or a config manager in game):
+
+* `[Posed weapons only] TakeAndHold = true`: starting weapons, the item constructor, weapon cases and sosig drops only give guns with poses. It takes effect when the next run starts.
+* `[Posed weapons only] SupplyRaid = true`: in the [Supply Raid](https://thunderstore.io/c/h3vr/p/Packer/SupplyRaid/) mod, the buy menu, starting gear and loot drops only give guns with poses. A Supply Raid item that's a bundle (a gun with its magazines) is kept when its gun has poses.
+
+Both are off by default. Only guns are filtered: magazines, ammo, attachments, melee weapons and grenades spawn as usual. A gun counts as posed when a pose set lists its item ID (or, with `[Auto copy] InGameFallback` on, when it borrows a similar gun's poses). If a pool or category has no posed guns at all, it keeps all of its guns so the game still has something to give you (the BepInEx log says which).
+
+## Grab snapping for posed items
+
+GlovesTan3 lets you grab anything that isn't a gun anywhere and at any angle (free grab), so a posed magazine, knife or foregrip could end up in the hand at an angle its pose doesn't fit. PoseKit turns snapping back on for anything that has a pose file: it snaps to its grip as in plain H3VR, and the pose lines up. Objects without a pose file keep GlovesTan3's free grab. Turn it off with `[Grab] SnapPosedItems = false` in `gt3posekit.loader.cfg`.
 
 ## Glove model
 
@@ -204,6 +228,14 @@ The gun's **Mag release** slots (L/R) hold the pose for pressing the magazine re
 * **VR editor:** while the Mag release slot is selected, the gun you're holding shows that pose continuously, so you can see what you're editing.
 * Capture works as usual: select the Mag release slot, place your thumb, press **Capture hands**.
 
+### Slide release
+
+The gun's **Slide release** slots (L/R) hold the pose for pressing the slide stop or bolt release, for example the thumb pushing the slide stop down.
+
+* It plays when a locked-back slide (pistols) or bolt (closed-bolt rifles such as the AR-15) is sent home with the release button, with the same timing as Mag release.
+* It doesn't play when you rack the slide or bolt with the other hand.
+* **VR editor:** while the Slide release slot is selected, the gun you're holding shows that pose continuously. Capture works as usual.
+
 ### Retention reload (magazine)
 
 The magazine's **Retention** slots (L/R) hold the pose for carrying two magazines in one hand, for example the fresh magazine gripped normally and the spent one tucked against the palm with your little finger.
@@ -261,6 +293,11 @@ Choose **Magazine** in the picker. These poses are used whenever you hold a matc
 
 * Matching uses **magazine types** (every magazine of that type, filled in automatically when you load a gun's model) and/or magazine **item IDs**.
 * Load a magazine's model from the game link (category *Magazine*, or *Load a compatible magazine's model*). You can also capture while holding one.
+* **Guns that share a magazine** (for example several rifles using STANAG magazines) each keep their own magazine poses. The magazine in your hand uses the set of the gun you're using it with: the gun in your other hand, else (in the VR editor) the set you're editing, else the gun the magazine was last in, else the gun you held last. It switches straight away, so a magazine picked up near one gun takes the right poses when you bring it to another.
+* **Inserting (two-stage magazine pose, needs [6FingerReload](https://thunderstore.io/c/h3vr/p/NGA/6FingerReload/)):** H3VR loads a magazine the moment it touches the magwell, so on its own there is no insertion to pose. With 6FingerReload you push the magazine into the magwell yourself, and PoseKit uses the magazine's optional **Inserting** slot (`Insert` L/R) while you do: the hand holds the magazine with the normal pose, then changes to Inserting (for example the palm flat on the base) once the magazine is in the magwell. While you push, the hand also stays on the magazine as it slides into the gun, instead of floating where your controller is. Once it seats, the hand stays on the magazine in the Inserting pose until you let go of the grip or move your hand away. Turn both off with `[Magazine] LatchHandWhenInserting = false` in `gt3posekit.loader.cfg`. In the VR editor, selecting the Inserting slot shows it continuously, and **Capture hands** captures into it.
+* **Separate poses for one magazine:** a magazine you hold differently from the rest of its type (a drum, a long or extended magazine) can have poses of its own, matched by its item ID. Slots it doesn't pose use the shared magazine poses, and a pose set made just for that magazine wins over sets that only cover its type.
+  * **VR editor:** after **Magazine** (now **Magazine (all)**), **◀ Target ▶** lists **Mag: *name*** for each magazine that has poses of its own, and for each compatible magazine in your hands or in the gun. A new one starts as a copy of the shared poses (shown with *(new)*). Edit or capture its slots, and Save. A copy you never change isn't saved. **Capture hands** while holding a magazine goes to that magazine's own poses if it has them, else to the shared ones.
+  * **Browser editor:** on the Magazine target, **Poses for** picks *All magazines (shared)* or one magazine. Choose **+ Separate poses for one magazine…** to add one: it fills in the magazine whose model or capture you loaded last, or type its item ID. Its palmed-magazine placement for retention reloads is its own too. The game link's magazine list loads any compatible magazine's model, so you can load the drum to pose on it.
 
 In game, the loader adds a `HandPoseItem` under the slide or handle's `FVRInteractiveObject.GameObject`, or under the magazine. That is exactly where GlovesTan3 looks when you grab it.
 
@@ -317,7 +354,7 @@ When the gloves first appear, PoseKit writes `skins/glove-material.txt`, listing
 
 All positions and rotations use Unity coordinates, in metres, relative to the gun's root transform with its scale removed.
 
-* `gt3poses`: exported pose set; the loader reads this. Matches guns by `match.itemIds` (FVRObject.ItemID) or `match.objectNames`. Version 2 adds `parts[]` (`path`, `type`, `poses`, in part space), `pump` (`poses`, in pump space) and `magazine` (`itemIds`, `magazineTypes`, `poses`, in magazine space).
+* `gt3poses`: exported pose set; the loader reads this. Matches guns by `match.itemIds` (FVRObject.ItemID) or `match.objectNames`. Version 2 adds `parts[]` (`path`, `type`, `poses`, in part space), `pump` (`poses`, in pump space) and `magazine` (`itemIds`, `magazineTypes`, `poses`, in magazine space; `palmed` for retention reloads; `variants[]` with `name`, `itemIds`, `poses` and `palmed` for magazines with poses of their own).
 * `gt3rig`: hand skeleton (`joints[i].parent`, with `local` relative to the parent joint or to the hand root frame).
 * `gt3capture`: one hand's joints on a held object, plus its rig and reference geometry.
 * `gt3model`: an item's reference geometry (meshes, locked parts as `meshbox` prims, colliders, markers).

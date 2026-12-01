@@ -19,12 +19,13 @@ namespace GT3PoseKit
             public string target;   // "gun", "mag", "pump" or "part:<path>"
             public string slot;     // e.g. "IdleR"
             public PoseSet set;     // the editor's current (unsaved) pose set
+            public string magId;    // "mag": a magazine variant's item ID, or empty for the shared magazine poses
         }
 
         class GhostFocus
         {
             public PoseSet set;
-            public string target, slot, version;
+            public string target, slot, version, magId;
             public float time;
         }
 
@@ -65,7 +66,7 @@ namespace GT3PoseKit
             if (req == null || req.format != "gt3ghost") throw new Exception("expected a gt3ghost request");
             if (req.clear || req.set == null || string.IsNullOrEmpty(req.slot)) { _ghostBrowser = null; return "{\"ok\":true,\"ghost\":false}"; }
             _ghostBrowserCount++;
-            _ghostBrowser = new GhostFocus { set = req.set, target = string.IsNullOrEmpty(req.target) ? "gun" : req.target, slot = req.slot, version = "b" + _ghostBrowserCount, time = Time.time };
+            _ghostBrowser = new GhostFocus { set = req.set, target = string.IsNullOrEmpty(req.target) ? "gun" : req.target, slot = req.slot, magId = string.IsNullOrEmpty(req.magId) ? null : req.magId, version = "b" + _ghostBrowserCount, time = Time.time };
             string where = _ghostOn != null ? _ghostOn.gameObject.name : "";
             return "{\"ok\":true,\"ghost\":true,\"on\":\"" + Esc(where) + "\"}";
         }
@@ -76,7 +77,7 @@ namespace GT3PoseKit
         {
             GhostFocus vr = null;
             if (_vrPanel != null && _vrPanel.activeInHierarchy && _vrSet != null && _vrTarget != "empty")
-                vr = new GhostFocus { set = _vrSet, target = _vrTarget, slot = _vrSlot, time = _vrFocusTime, version = null };
+                vr = new GhostFocus { set = _vrSet, target = _vrTarget, slot = _vrSlot, magId = _vrTarget == "mag" ? _vrMagVar : null, time = _vrFocusTime, version = null };
             if (vr != null && (_ghostBrowser == null || vr.time >= _ghostBrowser.time)) return vr;
             return _ghostBrowser;
         }
@@ -89,16 +90,16 @@ namespace GT3PoseKit
             var focus = CurrentGhostFocus();
             if (focus == null || focus.set == null) { HideGhost(); return; }
 
-            PoseData pd = FindPose(PosesFor(focus.set, focus.target), focus.slot);
+            PoseData pd = FindPose(PosesFor(focus.set, focus.target, focus.magId), focus.slot);
             // The ghost palmed magazine still shows on a Retention slot that has no hand pose yet.
             bool retain = focus.target == "mag" && focus.slot != null && focus.slot.StartsWith("Retain");
             if (pd == null && !retain) { HideGhost(); return; }
 
             // Pick the weapon (re-scanned twice a second, or straight away when the focus changes).
-            string scanKey = SetKey(focus.set) + "|" + focus.target;
+            string scanKey = SetKey(focus.set) + "|" + focus.target + "|" + focus.magId;
             if (_ghostOn == null || scanKey != _ghostScanKey || Time.time > _ghostScanAt)
             {
-                _ghostOn = NearestMatch(focus.set, focus.target == "mag");
+                _ghostOn = NearestMatch(focus.set, focus.target == "mag", focus.magId);
                 _ghostScanKey = scanKey;
                 _ghostScanAt = Time.time + 0.5f;
             }
@@ -197,7 +198,7 @@ namespace GT3PoseKit
         // ------------------------------------------------------------------ which weapon
 
         // The spawned object matching the pose set that's nearest the VR editor panel (or the head).
-        FVRPhysicalObject NearestMatch(PoseSet set, bool magazine)
+        FVRPhysicalObject NearestMatch(PoseSet set, bool magazine, string magId = null)
         {
             Vector3 from;
             if (_vrPanel != null && _vrPanel.activeInHierarchy) from = _vrPanel.transform.position;
@@ -212,7 +213,7 @@ namespace GT3PoseKit
             foreach (var o in FindObjectsOfType<FVRPhysicalObject>())
             {
                 if (o == null || !o.gameObject.activeInHierarchy) continue;
-                if (!(magazine ? MatchesMagazine(o, set) : MatchesGun(o, set))) continue;
+                if (!(magazine ? MatchesMagazine(o, set, magId) : MatchesGun(o, set))) continue;
                 float d = (o.transform.position - from).sqrMagnitude;
                 if (d < bestD) { bestD = d; best = o; }
             }
@@ -230,11 +231,15 @@ namespace GT3PoseKit
             return false;
         }
 
-        static bool MatchesMagazine(FVRPhysicalObject o, PoseSet set)
+        // magId: a magazine variant is being edited, so only that magazine. Otherwise the magazines the shared
+        // poses are for (not ones with a variant of their own).
+        static bool MatchesMagazine(FVRPhysicalObject o, PoseSet set, string magId = null)
         {
             var mag = o as FVRFireArmMagazine;
             if (mag == null || set.magazine == null) return false;
             var id = mag.ObjectWrapper != null ? mag.ObjectWrapper.ItemID : null;
+            if (!string.IsNullOrEmpty(magId)) return string.Equals(id, magId, StringComparison.OrdinalIgnoreCase);
+            if (HasVariantContent(FindVariant(set.magazine, id))) return false;
             if (!string.IsNullOrEmpty(id) && set.magazine.itemIds != null)
                 foreach (var m in set.magazine.itemIds) if (string.Equals(m, id, StringComparison.OrdinalIgnoreCase)) return true;
             var type = mag.MagazineType.ToString();

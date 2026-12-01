@@ -26,12 +26,12 @@ namespace GT3PoseKit
 
             bool left = focus.slot.EndsWith("L");
             var side = left ? "L" : "R";
-            var pm = FindPalmed(focus.set.magazine, side);
+            var pm = FindPalmedFor(focus.set.magazine, focus.magId, side);
 
             // H3VR stacks the second magazine beside the held one, on the side it came from. For the ghost, use
             // the side the hand is on (from the Retention or Idle pose), else the magazine's right.
             float sign = 1f;
-            var pd = handPose ?? FindPose(focus.set.magazine != null ? focus.set.magazine.poses : null, "Idle" + side);
+            var pd = handPose ?? FindPose(MagPoses(focus.set.magazine, focus.magId), "Idle" + side);
             var rig = pd != null ? Rig(left) : null;
             if (rig != null && pd.joints.Length == rig.n) sign = rig.ToLocal(pd).rootP.x < 0f ? -1f : 1f;
 

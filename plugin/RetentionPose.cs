@@ -9,15 +9,96 @@ namespace GT3PoseKit
     // stacks the two (FVRFireArmMagazine m_magChild / m_magParent). While the held magazine has a palmed partner,
     // the hand blends into the magazine's "Retain" pose. GlovesTan3 has no slot for this, so the blend is written
     // into the magazine's Idle / Fore poses for that side and restored when the partner is gone.
+    //
+    // Insert (two-stage magazine pose), with the 6FingerReload mod: H3VR loads a magazine the instant it touches the
+    // magwell, so there is no insertion to pose. 6FingerReload instead puts the magazine "on rails" in the magwell
+    // (SixFingerReload.acceptedRailedMag) and slides its visual (Viz) along the magwell as you push, while the real
+    // magazine stays at your hand. While on rails the hand blends from Idle (gripping) into the magazine's "Insert"
+    // pose (e.g. palm flat on the base), and the hand is latched to the sliding visual so it rides the bottom of
+    // the magazine into the gun instead of floating where the magazine really is.
     public partial class PoseKitPlugin
     {
         const float RetainBlendTime = 0.1f;
+        BepInEx.Configuration.ConfigEntry<bool> _latchInsert;
+        static System.Reflection.FieldInfo _sfrRailed;   // NGA.SixFingerReload.acceptedRailedMag (static), when installed
+        static bool _sfrLooked;
+
+        void BindInsertConfig()
+        {
+            _latchInsert = Config.Bind("Magazine", "LatchHandWhenInserting", true, "With the 6FingerReload mod: while a posed magazine is being pushed into the magwell, the hand follows the magazine into the gun (instead of staying where the magazine really is, at your controller).");
+        }
+
+        // The magazine 6FingerReload has on rails in a magwell right now, if that mod is installed.
+        static FVRFireArmMagazine RailedMag()
+        {
+            if (!_sfrLooked)
+            {
+                _sfrLooked = true;
+                var t = HarmonyLib.AccessTools.TypeByName("NGA.SixFingerReload");
+                _sfrRailed = t != null ? HarmonyLib.AccessTools.Field(t, "acceptedRailedMag") : null;
+            }
+            if (_sfrRailed == null) return null;
+            try { return _sfrRailed.GetValue(null) as FVRFireArmMagazine; } catch { return null; }
+        }
+
+        // After a magazine you pushed in seats, the hand that pushed it stays on it in the Insert pose (RE4-style)
+        // until you let go of the grip, grab something, move the hand away, or the magazine comes out.
+        class SeatHold { public Injected e; public FVRFireArmMagazine mag; public bool left; }
+        readonly Dictionary<bool, SeatHold> _seatHold = new Dictionary<bool, SeatHold>();
+        const float SeatHoldReach = 0.15f;  // metres the controller may move from the shown wrist before the hand lets go
+
+        bool SeatHolding(Injected e, bool left)
+        {
+            SeatHold h;
+            return _seatHold.TryGetValue(left, out h) && h != null && h.e == e;
+        }
+
+        void UpdateSeatHolds(FVRViveHand[] hands)
+        {
+            foreach (var left in new[] { true, false })
+            {
+                SeatHold h;
+                if (!_seatHold.TryGetValue(left, out h) || h == null) continue;
+                var hand = hands[left ? 0 : 1];
+                bool keep = hand != null && h.mag != null && h.mag.FireArm != null && h.e.hpi != null
+                            && hand.CurrentInteractable == null
+                            && (hand.Input.GripPressed || hand.Input.IsGrabbing)
+                            && WristNear(h, hand);
+                if (!keep) _seatHold.Remove(left);
+            }
+        }
+
+        // The controller is still near where the glove is shown (its wrist joint on the magazine).
+        bool WristNear(SeatHold h, FVRViveHand hand)
+        {
+            var pose = GetSlot(h.e.hpi, "Idle" + (h.left ? "L" : "R"));
+            if (pose == null || pose.Fingers == null || pose.Fingers.Length == 0 || pose.Fingers[0] == null) return false;
+            return Vector3.Distance(hand.transform.position, pose.Fingers[0].transform.position) < SeatHoldReach;
+        }
+
+        // The glove to show on the seated magazine, posed as its Insert pose (world space), or null.
+        internal HandPose SeatHoldPose(bool left)
+        {
+            SeatHold h;
+            if (!_seatHold.TryGetValue(left, out h) || h == null || h.e.hpi == null) return null;
+            return GetSlot(h.e.hpi, "Idle" + (left ? "L" : "R"));   // holds the Insert pose while the hold lasts
+        }
+
+        static bool IsRailed(FVRFireArmMagazine mag)
+        {
+            return mag != null && mag.FireArm == null && mag.IsNonPhysForLoad && RailedMag() == mag;
+        }
 
         class RetainWatch
         {
             public FVRFireArmMagazine mag;
             public float weight;
+            public float insert;  // Insert pose weight
             public bool left;
+            public bool latched;                        // hand pose point following the sliding visual
+            public bool wasRailed;                      // held on rails last frame (to see it seat)
+            public Vector3 hpiPos; public Quaternion hpiRot = Quaternion.identity;   // its own local pose
+            public Vector3 vizPos; public Quaternion vizRot = Quaternion.identity;   // the visual's resting local pose
         }
 
         readonly Dictionary<int, RetainWatch> _retainWatch = new Dictionary<int, RetainWatch>();
@@ -32,6 +113,7 @@ namespace GT3PoseKit
         {
             var mm = GM.CurrentMovementManager;
             if (mm == null || mm.Hands == null || mm.Hands.Length < 2) return;
+            UpdateSeatHolds(mm.Hands);
 
             foreach (var e in _injected)
             {
@@ -57,16 +139,37 @@ namespace GT3PoseKit
                                && _vrSlot == "Retain" + side && _vrSet != null && SetKey(_vrSet) == SetKey(e.set);
 
                 bool want = held && (preview || HasPalmedPartner(mag))
-                            && FindPose(e.set.magazine.poses, "Retain" + side) != null;
+                            && FindPose(MagPoses(e.set.magazine, e.magId), "Retain" + side) != null;
+
+                // Insert: by distance to the magwell (or held fully while the VR editor shows the Insert slot).
+                bool insertPreview = held && _vrPanel != null && _vrPanel.activeInHierarchy && _vrTarget == "mag"
+                                     && _vrSlot == "Insert" + side && _vrSet != null && SetKey(_vrSet) == SetKey(e.set);
+                bool railed = IsRailed(mag);
+                // Just seated from the rails while you were pushing it: keep that hand on it in the Insert pose.
+                string pushSide = w.left ? "L" : "R";
+                if (w.wasRailed && !held && mag.FireArm != null && _latchInsert.Value
+                    && FindPose(MagPoses(e.set.magazine, e.magId), "Insert" + pushSide) != null)
+                    _seatHold[w.left] = new SeatHold { e = e, mag = mag, left = w.left };
+                w.wasRailed = railed && held;
+                bool seatHold = SeatHolding(e, w.left);
+
+                float insertWant = 0f;
+                if (held && FindPose(MagPoses(e.set.magazine, e.magId), "Insert" + side) != null)
+                    insertWant = insertPreview || (railed && !preview) ? 1f : 0f;
+                if (seatHold) { insertWant = 1f; w.insert = 1f; }
+                UpdateLatch(e, w, mag, railed && held && _latchInsert.Value);
 
                 // Hand changed while blended: put the old side back first.
-                if (w.weight > 0f && held && w.left != left) { ApplyRetainBlend(e, w.left, 0f); w.weight = 0f; }
+                if ((w.weight > 0f || w.insert > 0f) && held && w.left != left) { ApplyRetainBlend(e, w.left, 0f, 0f); w.weight = 0f; w.insert = 0f; }
                 if (held) w.left = left;
 
-                float before = w.weight;
+                float before = w.weight, beforeIns = w.insert;
                 w.weight = preview ? 1f : Mathf.MoveTowards(w.weight, want ? 1f : 0f, Time.deltaTime / RetainBlendTime);
+                // Follows the distance, smoothed a little so it doesn't jitter.
+                w.insert = insertPreview ? 1f : Mathf.MoveTowards(w.insert, insertWant, Time.deltaTime / 0.08f);
                 // Write while blending, and once more on reaching 0 so the saved poses are restored exactly.
-                if (w.weight > 0f || before > 0f) ApplyRetainBlend(e, w.left, Mathf.SmoothStep(0f, 1f, w.weight));
+                if (w.weight > 0f || before > 0f || w.insert > 0f || beforeIns > 0f)
+                    ApplyRetainBlend(e, w.left, Mathf.SmoothStep(0f, 1f, w.weight), Mathf.SmoothStep(0f, 1f, w.insert));
             }
 
             if (Time.time > _retainWatchCleanup)
@@ -80,7 +183,12 @@ namespace GT3PoseKit
 
         internal static PalmedMag FindPalmed(MagazinePoses m, string side)
         {
-            if (m != null && m.palmed != null) foreach (var p in m.palmed) if (p != null && p.side == side) return p;
+            return m != null ? FindPalmed(m.palmed, side) : null;
+        }
+
+        internal static PalmedMag FindPalmed(PalmedMag[] list, string side)
+        {
+            if (list != null) foreach (var p in list) if (p != null && p.side == side) return p;
             return null;
         }
 
@@ -91,28 +199,73 @@ namespace GT3PoseKit
             if (held == null || held.m_hand == null || mm == null || mm.Hands == null || mm.Hands.Length < 2) return null;
             string side = held.m_hand == mm.Hands[0] ? "L" : "R";
             var set = FindMagazineSet(held);
-            return set != null ? FindPalmed(set.magazine, side) : null;
+            return set != null ? FindPalmedFor(set.magazine, MagItemId(held), side) : null;
         }
 
-        // Blend this side's magazine poses toward Retain by weight (0 restores the saved poses exactly).
-        void ApplyRetainBlend(Injected e, bool left, float weight)
+        // While the magazine is on rails, keep the hand pose point at the same place on the sliding visual as it has
+        // on the magazine at rest; put it back afterwards. GlovesTan3 draws the posed hand at that point.
+        void UpdateLatch(Injected e, RetainWatch w, FVRFireArmMagazine mag, bool want)
+        {
+            var hpi = e.hpi != null ? e.hpi.transform : null;
+            var viz = mag.Viz;
+            if (hpi == null || viz == null || viz == mag.transform || viz.parent == null) want = false;
+            if (!want)
+            {
+                if (w.latched && hpi != null) { hpi.localPosition = w.hpiPos; hpi.localRotation = w.hpiRot; }
+                w.latched = false;
+                // Remember where the visual sits normally (relative to its parent), to know how far it has slid.
+                if (viz != null && viz != mag.transform && !mag.IsNonPhysForLoad) { w.vizPos = viz.localPosition; w.vizRot = viz.localRotation; }
+                return;
+            }
+            if (!w.latched) { w.hpiPos = hpi.localPosition; w.hpiRot = hpi.localRotation; w.latched = true; }
+            // The pose point's place relative to the resting visual, in the parent's space...
+            var vp = viz.parent;
+            var inv = Quaternion.Inverse(w.vizRot);
+            var hpiInParent = HpiInVizParent(hpi, vp, w);
+            var relRot = inv * hpiInParent.Value;
+            var relPos = inv * (hpiInParent.Key - w.vizPos);
+            // ...applied to where the visual is now.
+            hpi.position = viz.position + viz.rotation * Vector3.Scale(relPos, vp.lossyScale);
+            hpi.rotation = viz.rotation * relRot;
+        }
+
+        // The pose point's resting pose expressed in the visual's parent space.
+        static KeyValuePair<Vector3, Quaternion> HpiInVizParent(Transform hpi, Transform vizParent, RetainWatch w)
+        {
+            var parent = hpi.parent;
+            if (parent == null || parent == vizParent) return new KeyValuePair<Vector3, Quaternion>(w.hpiPos, w.hpiRot);
+            var worldPos = parent.TransformPoint(w.hpiPos);
+            var worldRot = parent.rotation * w.hpiRot;
+            return new KeyValuePair<Vector3, Quaternion>(vizParent.InverseTransformPoint(worldPos), Quaternion.Inverse(vizParent.rotation) * worldRot);
+        }
+
+        // Blend this side's magazine poses toward Retain, then Insert, by weight (0, 0 restores the saved poses exactly).
+        void ApplyRetainBlend(Injected e, bool left, float weight, float insert)
         {
             string side = left ? "L" : "R";
-            var data = e.set.magazine.poses;
+            var data = MagPoses(e.set.magazine, e.magId);
             var rp = FindPose(data, "Retain" + side);
-            if (rp == null) return;
+            var ip = FindPose(data, "Insert" + side);
+            if (rp == null) weight = 0f;
+            if (ip == null) insert = 0f;
+            if (rp == null && ip == null) return;
             foreach (var kind in new[] { "Idle", "Fore" })
             {
                 var hp = GetSlot(e.hpi, kind + side);
                 var pd = FindPose(data, kind + side) ?? FindPose(data, "Idle" + side);
                 if (hp == null || hp.Fingers == null || pd == null) continue;
-                int n = Mathf.Min(hp.Fingers.Length, Mathf.Min(pd.joints.Length, rp.joints.Length));
+                int n = Mathf.Min(hp.Fingers.Length, pd.joints.Length);
+                if (rp != null) n = Mathf.Min(n, rp.joints.Length);
+                if (ip != null) n = Mathf.Min(n, ip.joints.Length);
                 for (int i = 0; i < n; i++)
                 {
                     if (hp.Fingers[i] == null) continue;
                     var t = hp.Fingers[i].transform;
-                    t.localPosition = Vector3.Lerp(pd.joints[i].Pos, rp.joints[i].Pos, weight);
-                    t.localRotation = Quaternion.Slerp(pd.joints[i].Rot, rp.joints[i].Rot, weight);
+                    var pos = pd.joints[i].Pos; var rot = pd.joints[i].Rot;
+                    if (rp != null && weight > 0f) { pos = Vector3.Lerp(pos, rp.joints[i].Pos, weight); rot = Quaternion.Slerp(rot, rp.joints[i].Rot, weight); }
+                    if (ip != null && insert > 0f) { pos = Vector3.Lerp(pos, ip.joints[i].Pos, insert); rot = Quaternion.Slerp(rot, ip.joints[i].Rot, insert); }
+                    t.localPosition = pos;
+                    t.localRotation = rot;
                 }
             }
         }

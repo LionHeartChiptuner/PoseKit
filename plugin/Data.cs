@@ -92,6 +92,18 @@ namespace GT3PoseKit
         public string[] magazineTypes = new string[0];
         public PoseData[] poses;
         public PalmedMag[] palmed = new PalmedMag[0];   // where the palmed magazine sits during a retention reload
+        // Separate poses for particular magazines (e.g. the drum version of a magazine type), by item ID. A variant's
+        // slots replace the shared ones above; slots it doesn't have, and palmed placements it doesn't set, use them.
+        public MagazineVariant[] variants = new MagazineVariant[0];
+    }
+
+    [Serializable]
+    public class MagazineVariant
+    {
+        public string name = "";                        // for people reading the file, e.g. "AK-47 75rd Drum"
+        public string[] itemIds = new string[0];
+        public PoseData[] poses = new PoseData[0];
+        public PalmedMag[] palmed = new PalmedMag[0];
     }
 
     // The palmed (second) magazine during a retention reload, per hand. H3VR stacks it beside the held magazine

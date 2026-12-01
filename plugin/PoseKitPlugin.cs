@@ -12,21 +12,20 @@ namespace GT3PoseKit
 {
     [BepInPlugin(Guid, "GlovesTan3 PoseKit", Version)]
     [BepInProcess("h3vr.exe")]
-    [BepInDependency(H3MPGuid, BepInDependency.DependencyFlags.SoftDependency)]
     public partial class PoseKitPlugin : BaseUnityPlugin
     {
         public const string Guid = "gt3posekit.loader";
         public const string Version = "1.0.0";
         const string InjectedName = "GT3PoseKit_HandPoseItem";
-        const string H3MPGuid = "VIP.TommySoucy.H3MP";
 
         static readonly string[] Slots = { "IdleL", "IdleR", "ForeL", "ForeR", "FireStartL", "FireStartR", "FireEndL", "FireEndR" };
 
         string _dir;
         readonly Dictionary<string, PoseSet> _byItemId = new Dictionary<string, PoseSet>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, PoseSet> _byName = new Dictionary<string, PoseSet>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<string, PoseSet> _magById = new Dictionary<string, PoseSet>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<string, PoseSet> _magByType = new Dictionary<string, PoseSet>(StringComparer.OrdinalIgnoreCase);
+        // Every pose set covering a magazine item ID / type, in load order (several guns can share a magazine).
+        readonly Dictionary<string, List<PoseSet>> _magById = new Dictionary<string, List<PoseSet>>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, List<PoseSet>> _magByType = new Dictionary<string, List<PoseSet>>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<int> _checked = new HashSet<int>();
 
         ConfigEntry<KeyCode> _keyCaptureL, _keyCaptureR, _keyReload, _keyDumpRig, _keyExportModel, _keyOpenEditor, _keyVrEditor;
@@ -68,7 +67,7 @@ namespace GT3PoseKit
             _freezeDefault = Config.Bind("Ghost hands", "FreezeWeapon", false, "Start with 'Freeze gun' on: the weapon showing the ghost floats in place (no gravity) whenever nobody holds it. Toggle it from either editor.");
             _freezeOn = _freezeDefault.Value;
             BindRepoConfig();
-            BindEmptyConfig(); BindSkinConfig();
+            BindEmptyConfig(); BindSkinConfig(); BindPosedOnlyConfig(); BindSnapConfig(); BindInsertConfig();
             LoadEmptyHand();
             _supportRange = Config.Bind("Support grip", "Range", 0.08f, "Palm-to-palm distance (metres) within which the support pose shows. H3VR stabilizes up to 0.15; smaller is less sensitive. It lets go a little further out (x1.25) so it doesn't flicker.");
 
@@ -97,11 +96,17 @@ namespace GT3PoseKit
                 new HarmonyLib.Harmony(Guid + ".spawnguard").PatchAll(typeof(SpawnGuardPatch));
             }
             catch (Exception e) { Logger.LogWarning("Glove spawn guard unavailable (Harmony patch failed): " + e.Message); }
-            if (BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(H3MPGuid))
+            try
             {
-                try { StartH3MPGloveSync(); }
-                catch (Exception e) { Logger.LogWarning("H3MP glove sync unavailable (other players won't see your gloves): " + e.Message); }
+                var rh = new HarmonyLib.Harmony(Guid + ".release");
+                SlideReleasePatch.Install(rh);
+                BoltReleasePatch.Install(rh);
             }
+            catch (Exception e) { Logger.LogWarning("Slide release pose unavailable (Harmony patch failed): " + e.Message); }
+            try { InstallSnapPatch(); }
+            catch (Exception e) { Logger.LogWarning("Grab snapping for posed items unavailable (Harmony patch failed): " + e.Message); }
+            try { InstallPosedOnlyTnh(); }
+            catch (Exception e) { Logger.LogWarning("Posed weapons only (Take and Hold) unavailable (Harmony patch failed): " + e.Message); }
             try { RegisterWristMenu(); }
             catch (Exception e) { Logger.LogWarning("Sodalite wrist menu unavailable, hotkeys only: " + e.Message); }
             if (_bridgeEnabled.Value)
@@ -118,22 +123,6 @@ namespace GT3PoseKit
                 catch (Exception e) { _server = null; Logger.LogError("Editor bridge could not start on port " + _bridgePort.Value + ": " + e.Message); }
             }
             Logger.LogInfo("Pose folder: " + _dir);
-        }
-
-        // Kept in its own method so H3MP's types are only loaded when H3MP is installed.
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        void StartH3MPGloveSync()
-        {
-            var send = Config.Bind("Multiplayer", "ShareGloves", true, "In H3MP, show your GlovesTan3 gloves to other players (they need PoseKit and GlovesTan3 too).");
-            var show = Config.Bind("Multiplayer", "ShowOthersGloves", true, "In H3MP, show other players' GlovesTan3 gloves on their hands.");
-            var rate = Config.Bind("Multiplayer", "SendRate", 20, "How many times per second your glove pose is sent to other players (5 to 60).");
-            H3MPGloveSync.SendEnabled = send.Value;
-            H3MPGloveSync.ShowEnabled = show.Value;
-            H3MPGloveSync.SendInterval = 1f / Mathf.Clamp(rate.Value, 5, 60);
-            send.SettingChanged += (s, e) => H3MPGloveSync.SendEnabled = send.Value;
-            show.SettingChanged += (s, e) => H3MPGloveSync.ShowEnabled = show.Value;
-            rate.SettingChanged += (s, e) => H3MPGloveSync.SendInterval = 1f / Mathf.Clamp(rate.Value, 5, 60);
-            H3MPGloveSync.Install(gameObject, Logger, new HarmonyLib.Harmony(Guid + ".h3mp"));
         }
 
         // The editor page: an index.html next to the DLL wins (handy for updates), else the built-in copy.
@@ -330,6 +319,8 @@ namespace GT3PoseKit
                 var phys = RootObject(hand.CurrentInteractable);
                 if (phys != null) TryInject(phys);
             }
+            try { UpdateMagContext(); }
+            catch (Exception e) { if (_ghostWarned.Add("magctx:" + e.Message)) Logger.LogWarning("Magazine poses: " + e.Message); }
         }
 
         // ------------------------------------------------------------------ loading
@@ -374,9 +365,14 @@ namespace GT3PoseKit
             var mag = set.magazine;
             if (mag != null && HasPoses(mag.poses))
             {
-                foreach (var id in mag.itemIds ?? new string[0]) if (!string.IsNullOrEmpty(id)) _magById[id.Trim()] = set;
-                foreach (var t in mag.magazineTypes ?? new string[0]) if (!string.IsNullOrEmpty(t)) _magByType[t.Trim()] = set;
+                foreach (var id in mag.itemIds ?? new string[0]) if (!string.IsNullOrEmpty(id)) AddMagKey(_magById, id.Trim(), set);
+                foreach (var t in mag.magazineTypes ?? new string[0]) if (!string.IsNullOrEmpty(t)) AddMagKey(_magByType, t.Trim(), set);
             }
+            // Magazines with poses of their own (e.g. a drum) are found by item ID, even if the shared section is empty.
+            if (mag != null && mag.variants != null)
+                foreach (var v in mag.variants)
+                    if (v != null && HasPoses(v.poses))
+                        foreach (var id in v.itemIds ?? new string[0]) if (!string.IsNullOrEmpty(id)) AddMagKey(_magById, id.Trim(), set);
         }
 
         // A pose set's identity across live updates: its name, else its first match key.
@@ -387,6 +383,21 @@ namespace GT3PoseKit
             if (s.match != null && s.match.itemIds != null && s.match.itemIds.Length > 0) return s.match.itemIds[0];
             if (s.magazine != null && s.magazine.magazineTypes != null && s.magazine.magazineTypes.Length > 0) return "mag:" + s.magazine.magazineTypes[0];
             return "";
+        }
+
+        static void AddMagKey(Dictionary<string, List<PoseSet>> dict, string k, PoseSet set)
+        {
+            List<PoseSet> list;
+            if (!dict.TryGetValue(k, out list)) dict[k] = list = new List<PoseSet>();
+            list.RemoveAll(s => SetKey(s) == SetKey(set)); // the same set listed twice (e.g. both copies of a file)
+            list.Add(set);
+        }
+
+        static void Unregister(Dictionary<string, List<PoseSet>> dict, string key)
+        {
+            var empty = new List<string>();
+            foreach (var kv in dict) { kv.Value.RemoveAll(s => SetKey(s) == key); if (kv.Value.Count == 0) empty.Add(kv.Key); }
+            foreach (var k in empty) dict.Remove(k);
         }
 
         static void Unregister(Dictionary<string, PoseSet> dict, string key)
@@ -405,15 +416,16 @@ namespace GT3PoseKit
             public Transform parent;
             public PoseSet set;
             public string target; // "gun", "mag" or "part:<path>"
+            public string magId;  // "mag": the magazine's item ID (picks its variant poses, if the set has some)
             public bool foreFromIdle; // part is an alternate grip (pump…): Fore slots mirror Idle
             public Xf frame;          // "pumpfore" and "gun": the pump's rest frame in gun space (null if no pump)
         }
         readonly List<Injected> _injected = new List<Injected>();
 
-        static PoseData[] PosesFor(PoseSet set, string target)
+        static PoseData[] PosesFor(PoseSet set, string target, string magId = null)
         {
             if (target == "gun") return set.poses;
-            if (target == "mag") return set.magazine != null ? set.magazine.poses : null;
+            if (target == "mag") return MagPoses(set.magazine, magId);
             if (target == "pump") return set.pump != null ? set.pump.poses : null;
             if (target.StartsWith("part:"))
             {
@@ -493,7 +505,7 @@ namespace GT3PoseKit
             {
                 if (e.hpi == null || e.parent == null) { _injected.Remove(e); continue; }
                 if (SetKey(e.set) != key && !SharesKeys(e.set, set)) continue;
-                var data = PosesFor(set, e.target);
+                var data = PosesFor(set, e.target, e.magId);
                 if (e.target == "gun") data = GunPoses(set, e.frame);
                 if (e.foreFromIdle) data = WithForeFromIdle(data);
                 if (e.target == "pumpfore")
@@ -552,8 +564,19 @@ namespace GT3PoseKit
             if (a == null || b == null) return false;
             if (a.match != null && b.match != null &&
                 (overlap(a.match.itemIds, b.match.itemIds) || overlap(a.match.objectNames, b.match.objectNames))) return true;
+            // Different guns often share a magazine, so magazines only identify sets that are for magazines alone.
+            // (Matching on them made editing one gun rewrite another, and repo sync replace another gun's file.)
+            if (NamesGun(a) || NamesGun(b)) return false;
             return a.magazine != null && b.magazine != null &&
                    (overlap(a.magazine.itemIds, b.magazine.itemIds) || overlap(a.magazine.magazineTypes, b.magazine.magazineTypes));
+        }
+
+        static bool NamesGun(PoseSet s)
+        {
+            if (s.match == null) return false;
+            foreach (var x in s.match.itemIds ?? new string[0]) if (!string.IsNullOrEmpty(x) && x.Trim() != "") return true;
+            foreach (var x in s.match.objectNames ?? new string[0]) if (!string.IsNullOrEmpty(x) && x.Trim() != "") return true;
+            return false;
         }
 
         static string Esc(string s) { return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\""); }
@@ -596,10 +619,14 @@ namespace GT3PoseKit
         PoseSet AutoCopy(FVRPhysicalObject phys, string id)
         {
             if (!_autoCopy.Value || string.IsNullOrEmpty(id) || phys is FVRFireArmMagazine || !(phys is FVRFireArm)) return null;
+            return AutoCopyId(id, phys.ObjectWrapper != null ? phys.ObjectWrapper.DisplayName : null);
+        }
+
+        PoseSet AutoCopyId(string id, string name)
+        {
             PoseSet cached;
             if (_similarCache.TryGetValue(id, out cached)) return cached;
 
-            var name = phys.ObjectWrapper != null ? phys.ObjectWrapper.DisplayName : null;
             PoseSet best = null;
             string bestKey = null;
             float bestScore = _autoCopyThreshold.Value;
@@ -619,11 +646,7 @@ namespace GT3PoseKit
 
         PoseSet FindMagazineSet(FVRFireArmMagazine mag)
         {
-            PoseSet set;
-            var id = mag.ObjectWrapper != null ? mag.ObjectWrapper.ItemID : null;
-            if (!string.IsNullOrEmpty(id) && _magById.TryGetValue(id, out set)) return set;
-            if (_magByType.TryGetValue(mag.MagazineType.ToString(), out set)) return set;
-            return null;
+            return ChooseMagSet(mag);
         }
 
         // ------------------------------------------------------------------ injection
@@ -728,7 +751,11 @@ namespace GT3PoseKit
                 if (HasDirectHpi(parent)) return;
                 try
                 {
-                    Track(InjectHpi(parent, set.magazine.poses, false, null), parent, set, "mag");
+                    var magId = MagItemId(mag);
+                    var data = MagPoses(set.magazine, magId);
+                    if (!HasPoses(data)) return;
+                    Track(InjectHpi(parent, data, false, null), parent, set, "mag");
+                    _injected[_injected.Count - 1].magId = magId;
                     Logger.LogInfo("Applied magazine poses from '" + set.name + "' to " + mag.gameObject.name);
                 }
                 catch (Exception e) { Logger.LogError("Could not apply magazine poses from '" + set.name + "': " + e); }

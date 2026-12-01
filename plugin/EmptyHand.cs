@@ -39,6 +39,7 @@ namespace GT3PoseKit
             try
             {
                 var sys = __instance;
+                if (Plugin != null && sys != null && __0 != null && __0.CurrentInteractable == null && ShowSeatHold(sys)) return false;
                 if (Plugin == null || sys == null || __0 == null || !Plugin.EmptyPoseActive(sys)) return true;
                 if (__0.CurrentInteractable != null || Plugin.SupportShowing(sys.isLeft)) return true;
                 if (LockedHpi == null || LockedHpi.GetValue(sys) != null) return true;
@@ -59,6 +60,27 @@ namespace GT3PoseKit
                 return false;
             }
             catch { return true; } // never break GlovesTan3's own hand
+        }
+
+        // A magazine you pushed in just seated: keep the glove on it, in its Insert pose, where it sits in the gun.
+        static bool ShowSeatHold(HandsPoseSystem sys)
+        {
+            var pose = Plugin.SeatHoldPose(sys.isLeft);
+            if (pose == null || pose.Fingers == null || sys.Fingers == null || sys.HandPhys == null || sys.HandAnim == null) return false;
+            if (pose.Fingers.Length != sys.Fingers.Length) return false;
+            if (sys.HandPhys.activeSelf) sys.HandPhys.SetActive(false);
+            if (!sys.HandAnim.activeSelf) sys.HandAnim.SetActive(true);
+            if (sys.HP != null) sys.HP.HasPose = false;
+            // No release blend back through the magazine's holding pose afterwards: straight to the empty hand.
+            if (LockedHpi != null) LockedHpi.SetValue(sys, null);
+            if (ReleaseTimer != null) ReleaseTimer.SetValue(sys, 0f);
+            for (int i = 0; i < sys.Fingers.Length; i++)
+            {
+                if (sys.Fingers[i] == null || pose.Fingers[i] == null) continue;
+                sys.Fingers[i].transform.rotation = pose.Fingers[i].transform.rotation;
+                sys.Fingers[i].transform.position = pose.Fingers[i].transform.position;
+            }
+            return true;
         }
     }
 

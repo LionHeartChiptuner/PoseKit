@@ -13,9 +13,9 @@ namespace GT3PoseKit
     // Every change is applied live (same path as the browser editor's Live sync); Save writes the pose file.
     public partial class PoseKitPlugin
     {
-        static readonly string[] VrGunSlots = { "IdleL", "IdleR", "ForeL", "ForeR", "FireStartL", "FireStartR", "FireEndL", "FireEndR", "MagReleaseL", "MagReleaseR" };
+        static readonly string[] VrGunSlots = { "IdleL", "IdleR", "ForeL", "ForeR", "FireStartL", "FireStartR", "FireEndL", "FireEndR", "MagReleaseL", "MagReleaseR", "SlideReleaseL", "SlideReleaseR" };
         static readonly string[] VrOtherSlots = { "IdleL", "IdleR" };
-        static readonly string[] VrMagSlots = { "IdleL", "IdleR", "RetainL", "RetainR" };
+        static readonly string[] VrMagSlots = { "IdleL", "IdleR", "InsertL", "InsertR", "RetainL", "RetainR" };
         static readonly System.Text.RegularExpressions.Regex RackRe =
             new System.Text.RegularExpressions.Regex("slide|bolt|handle|charg|pump|fore.?end|lever|crank|cock", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
@@ -34,6 +34,8 @@ namespace GT3PoseKit
         static readonly float[] VrSteps = { 1f, 5f, 15f };
         bool _vrCoupleTip = true;
         bool _vrDirty;
+        string _vrMagVar;             // Magazine target: the item ID whose own poses are edited, or null for the shared ones
+        string _lastCapMagId;         // item ID of the magazine in the hand CaptureFor just read
         string _vrMsg = "";
         readonly List<string> _vrUndo = new List<string>();
         readonly Dictionary<bool, VrRig> _vrRigs = new Dictionary<bool, VrRig>();
@@ -328,6 +330,7 @@ namespace GT3PoseKit
             if (_vrSet.poses == null) _vrSet.poses = new PoseData[0];
             if (_vrSet.parts == null) _vrSet.parts = new PartPoses[0];
             _vrTarget = "gun";
+            _vrMagVar = null;
             _vrUndo.Clear();
             _vrRigs.Clear();
             _vrMsg = existing != null ? "Editing the saved poses for " + _vrSet.name : "New pose set for " + _vrSet.name;
@@ -376,12 +379,88 @@ namespace GT3PoseKit
 
         string[] VrSlots() { return _vrTarget == "gun" ? VrGunSlots : _vrTarget == "empty" ? EmptySlots : _vrTarget == "mag" ? VrMagSlots : VrOtherSlots; }
 
+        // The Magazine target is listed once for the shared poses ("Magazine (all)"), then once for each magazine
+        // with poses of its own and each compatible magazine in your hands or in the gun ("Mag: <name>").
         void VrCycleTarget(int dir)
         {
-            var t = VrTargets();
-            int i = Math.Max(0, t.IndexOf(_vrTarget));
-            _vrTarget = t[(i + dir + t.Count) % t.Count];
+            var t = new List<string>();
+            foreach (var x in VrTargets())
+            {
+                t.Add(x);
+                if (x == "mag") foreach (var id in VrMagVariantIds()) t.Add("mag|" + id);
+            }
+            string cur = _vrTarget == "mag" && _vrMagVar != null ? "mag|" + _vrMagVar : _vrTarget;
+            int i = t.IndexOf(cur);
+            if (i < 0) i = Math.Max(0, t.IndexOf(_vrTarget));
+            var next = t[(i + dir + t.Count) % t.Count];
+            if (next.StartsWith("mag|"))
+            {
+                _vrTarget = "mag";
+                _vrMagVar = next.Substring(4);
+                _vrMsg = FindVariant(_vrSet.magazine, _vrMagVar) != null
+                    ? "Poses for " + MagName(_vrMagVar) + " only. Slots it doesn't have use Magazine (all)"
+                    : "Separate poses for " + MagName(_vrMagVar) + ": they start as a copy of Magazine (all). Edit or capture a slot to begin";
+            }
+            else
+            {
+                _vrTarget = next;
+                _vrMagVar = null;
+                if (next == "mag" && _vrSet != null && _vrSet.magazine != null && _vrSet.magazine.variants != null && _vrSet.magazine.variants.Length > 0)
+                    _vrMsg = "Shared poses for every magazine without poses of its own";
+            }
             if (Array.IndexOf(VrSlots(), _vrSlot) < 0) _vrSlot = "Idle" + (SideLeft ? "L" : "R");
+        }
+
+        static string MagName(string itemId)
+        {
+            var n = DisplayNameOf(itemId);
+            return string.IsNullOrEmpty(n) ? itemId : n;
+        }
+
+        // Item IDs for the Magazine target's per-magazine entries: existing variants, then compatible magazines
+        // you're holding or that are in the gun.
+        List<string> VrMagVariantIds()
+        {
+            var ids = new List<string>();
+            Func<string, bool> has = id => ids.Exists(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+            if (_vrSet != null && _vrSet.magazine != null && _vrSet.magazine.variants != null)
+                foreach (var v in _vrSet.magazine.variants)
+                    if (v != null && v.itemIds != null && v.itemIds.Length > 0 && !string.IsNullOrEmpty(v.itemIds[0]) && !has(v.itemIds[0])) ids.Add(v.itemIds[0].Trim());
+            var fa = _vrGun as FVRFireArm;
+            if (fa == null) return ids;
+            var mags = new List<FVRFireArmMagazine>();
+            if (fa.Magazine != null) mags.Add(fa.Magazine);
+            var mm = GM.CurrentMovementManager;
+            if (mm != null && mm.Hands != null)
+                foreach (var h in mm.Hands)
+                {
+                    var m = h != null ? RootObject(h.CurrentInteractable) as FVRFireArmMagazine : null;
+                    if (m != null) mags.Add(m);
+                }
+            foreach (var m in mags)
+            {
+                var id = MagItemId(m);
+                if (!string.IsNullOrEmpty(id) && m.MagazineType == fa.MagazineType && !has(id)) ids.Add(id);
+            }
+            return ids;
+        }
+
+        // The variant being edited; created on first change as a copy of the shared magazine poses.
+        MagazineVariant VrVariant(bool create)
+        {
+            if (_vrSet == null || _vrSet.magazine == null || string.IsNullOrEmpty(_vrMagVar)) return null;
+            var v = FindVariant(_vrSet.magazine, _vrMagVar);
+            if (v == null && create)
+            {
+                v = DeepCopy(new MagazineVariant
+                {
+                    name = MagName(_vrMagVar), itemIds = new[] { _vrMagVar },
+                    poses = _vrSet.magazine.poses ?? new PoseData[0], palmed = _vrSet.magazine.palmed ?? new PalmedMag[0]
+                });
+                var list = new List<MagazineVariant>(_vrSet.magazine.variants ?? new MagazineVariant[0]) { v };
+                _vrSet.magazine.variants = list.ToArray();
+            }
+            return v;
         }
 
         void VrCycleSlot(int dir)
@@ -412,7 +491,7 @@ namespace GT3PoseKit
             if (target == "empty") return _empty.poses;
             if (_vrSet == null) return null;
             if (target == "gun") return _vrSet.poses;
-            if (target == "mag") return _vrSet.magazine.poses;
+            if (target == "mag") return _vrMagVar != null ? MagPoses(_vrSet.magazine, _vrMagVar) : _vrSet.magazine.poses;
             if (target == "pump") return _vrSet.pump.poses;
             var path = target.Substring(5);
             foreach (var p in _vrSet.parts) if (p.path == path) return p.poses;
@@ -423,7 +502,12 @@ namespace GT3PoseKit
         {
             if (target == "empty") { _empty.poses = arr; return; }
             if (target == "gun") { _vrSet.poses = arr; return; }
-            if (target == "mag") { _vrSet.magazine.poses = arr; return; }
+            if (target == "mag")
+            {
+                if (_vrMagVar != null) VrVariant(true).poses = DeepCopy(new MagazineVariant { poses = arr }).poses;
+                else _vrSet.magazine.poses = arr;
+                return;
+            }
             if (target == "pump") { _vrSet.pump.poses = arr; return; }
             var path = target.Substring(5);
             foreach (var p in _vrSet.parts) if (p.path == path) { p.poses = arr; return; }
@@ -597,7 +681,22 @@ namespace GT3PoseKit
             if (_vrSet.magazine == null) { _vrMsg = "This pose set has no magazine section yet: pose the magazine first"; return; }
             var side = SideLeft ? "L" : "R";
             PushUndo();
-            var pm = FindPalmed(_vrSet.magazine, side);
+            PalmedMag pm;
+            if (_vrMagVar != null)
+            {
+                // This magazine's own placement, starting from the shared one.
+                var v = VrVariant(true);
+                pm = FindPalmed(v.palmed, side);
+                if (pm == null)
+                {
+                    var shared = FindPalmed(_vrSet.magazine, side);
+                    pm = shared != null ? DeepCopy(shared) : new PalmedMag();
+                    pm.side = side;
+                    var list = new List<PalmedMag>(v.palmed ?? new PalmedMag[0]) { pm };
+                    v.palmed = list.ToArray();
+                }
+            }
+            else pm = FindPalmed(_vrSet.magazine, side);
             if (pm == null)
             {
                 pm = new PalmedMag { side = side };
@@ -653,9 +752,18 @@ namespace GT3PoseKit
             if (OnRetainSlot() && _vrAdjustMag)
             {
                 var side = SideLeft ? "L" : "R";
-                if (FindPalmed(_vrSet.magazine, side) == null) { _vrMsg = "The palmed magazine already sits where H3VR puts it"; return; }
+                var cur = FindPalmedFor(_vrSet.magazine, _vrMagVar, side);
+                if (cur == null || (cur.Pos == Vector3.zero && cur.Euler == Vector3.zero)) { _vrMsg = "The palmed magazine already sits where H3VR puts it"; return; }
                 PushUndo();
-                _vrSet.magazine.palmed = System.Array.FindAll(_vrSet.magazine.palmed, p => p != null && p.side != side);
+                if (_vrMagVar != null)
+                {
+                    // A zero placement of its own, so the shared one doesn't apply to this magazine.
+                    var v = VrVariant(true);
+                    var keep = new List<PalmedMag>(System.Array.FindAll(v.palmed ?? new PalmedMag[0], p => p != null && p.side != side));
+                    if (FindPalmed(_vrSet.magazine, side) != null) keep.Add(new PalmedMag { side = side });
+                    v.palmed = keep.ToArray();
+                }
+                else _vrSet.magazine.palmed = System.Array.FindAll(_vrSet.magazine.palmed, p => p != null && p.side != side);
                 VrApply();
                 _vrMsg = "The palmed magazine is back where H3VR puts it";
                 return;
@@ -689,19 +797,30 @@ namespace GT3PoseKit
             }
             PushUndo();
             var done = new List<string>();
-            string bestTarget = null, bestSlot = null;
+            string bestTarget = null, bestSlot = null, bestVar = _vrMagVar;
             foreach (var left in new[] { false, true })
             {
                 string target, slot, why;
                 var pd = CaptureFor(left, out target, out slot, out why);
                 if (pd == null) continue;
-                var saved = _vrTarget;
+                var saved = _vrTarget; var savedVar = _vrMagVar;
                 _vrTarget = target;
+                string label = LabelOf(target);
+                if (target == "mag")
+                {
+                    // A magazine's capture goes to the poses that magazine uses: its own (if it has them or they're
+                    // selected), else the shared ones.
+                    var id = _lastCapMagId;
+                    bool own = !string.IsNullOrEmpty(id) && (string.Equals(id, _vrMagVar, StringComparison.OrdinalIgnoreCase) || FindVariant(_vrSet.magazine, id) != null);
+                    _vrMagVar = own ? id : null;
+                    if (own) label = "Mag: " + MagName(id);
+                }
                 PutSlot(pd);
-                _vrTarget = saved;
-                done.Add((left ? "left" : "right") + " > " + LabelOf(target) + " / " + Pretty(slot));
+                var usedVar = _vrMagVar;
+                _vrTarget = saved; _vrMagVar = savedVar;
+                done.Add((left ? "left" : "right") + " > " + label + " / " + Pretty(slot));
                 // Focus the most specific capture (a pump, part or magazine beats the gun body).
-                if (bestTarget == null || bestTarget == "gun") { bestTarget = target; bestSlot = slot; }
+                if (bestTarget == null || bestTarget == "gun") { bestTarget = target; bestSlot = slot; bestVar = target == "mag" ? usedVar : null; }
             }
             if (done.Count == 0)
             {
@@ -710,6 +829,7 @@ namespace GT3PoseKit
                 return;
             }
             _vrTarget = bestTarget;
+            _vrMagVar = bestTarget == "mag" ? bestVar : null;
             _vrSlot = bestSlot;
             VrApply();
             _vrMsg = "Captured " + string.Join(", ", done.ToArray());
@@ -727,6 +847,7 @@ namespace GT3PoseKit
             if (cap == null) { why = error; return null; }
             var held = cap.source;
             string side = left ? "L" : "R";
+            _lastCapMagId = cap.isMagazine ? MagItemId(held as FVRFireArmMagazine) : null;
             if (cap.isMagazine) target = "mag";
             else if (held != _vrGun) { why = "holding something else"; return null; }
             else if (cap.isPump) target = "pump";
@@ -735,7 +856,9 @@ namespace GT3PoseKit
 
             if (target == "mag")
                 // Holding two palmed magazines, or editing the Retention slot: capture into Retain.
-                slot = (HasPalmedPartner(held as FVRFireArmMagazine) || (_vrTarget == "mag" && _vrSlot == "Retain" + side)) ? "Retain" + side : "Idle" + side;
+                slot = (HasPalmedPartner(held as FVRFireArmMagazine) || (_vrTarget == "mag" && _vrSlot == "Retain" + side)) ? "Retain" + side
+                     : _vrTarget == "mag" && _vrSlot == "Insert" + side ? "Insert" + side   // editing the Inserting slot
+                     : "Idle" + side;
             else if (target != "gun") slot = "Idle" + side;
             else if (cap.isSupport) slot = "Fore" + side; // free hand supporting a pistol: the support grip
             else if (cap.onForegrip) slot = GunHasPump() ? null : "Fore" + side;
@@ -762,6 +885,8 @@ namespace GT3PoseKit
             if (_vrTarget == "empty") return EmptyCapture(SideLeft, _vrSlot);
             string target, slot, why;
             var pd = CaptureFor(SideLeft, out target, out slot, out why);
+            if (pd != null && target == "mag" && _vrMagVar != null && !string.Equals(_lastCapMagId, _vrMagVar, StringComparison.OrdinalIgnoreCase))
+            { _vrMsg = "Hold " + MagName(_vrMagVar) + " to capture its poses, or pick Magazine (all)"; return null; }
             if (pd == null || target != _vrTarget) { _vrMsg = "Grip the " + VrTargetLabel().ToLowerInvariant() + " with your " + (SideLeft ? "left" : "right") + " hand, or press Capture hands"; return null; }
             pd.slot = _vrSlot;
             return pd;
@@ -814,6 +939,7 @@ namespace GT3PoseKit
             }
             if (_vrSet != null && (_vrDirty || _vrTarget != "empty"))
             {
+                PruneVariants(_vrSet.magazine); // drop magazines' own poses that ended up the same as the shared ones
                 try { ApplyLive(_vrSet, true); _vrDirty = false; saved.Add(PoseFileName(_vrSet.name)); }
                 catch (Exception e) { _vrMsg = "Could not save: " + e.Message; return; }
             }
@@ -879,11 +1005,16 @@ namespace GT3PoseKit
         {
             var side = slot.EndsWith("L") ? " L" : " R";
             var k = slot.Substring(0, slot.Length - 1);
-            return (k == "Fore" ? "Fore/Support" : k == "FireStart" ? "Fire start" : k == "FireEnd" ? "Fire end" : k == "MagRelease" ? "Mag release"
-                    : k == "Retain" ? "Retention" : k == "ThumbsUp" ? "Thumbs up" : k == "FingerGun" ? "Finger gun" : k) + side;
+            return (k == "Fore" ? "Fore/Support" : k == "FireStart" ? "Fire start" : k == "FireEnd" ? "Fire end" : k == "MagRelease" ? "Mag release" : k == "SlideRelease" ? "Slide release"
+                    : k == "Retain" ? "Retention" : k == "Insert" ? "Inserting" : k == "ThumbsUp" ? "Thumbs up" : k == "FingerGun" ? "Finger gun" : k) + side;
         }
 
-        string VrTargetLabel() { return LabelOf(_vrTarget); }
+        string VrTargetLabel()
+        {
+            if (_vrTarget != "mag") return LabelOf(_vrTarget);
+            if (_vrMagVar != null) return "Mag: " + MagName(_vrMagVar) + (FindVariant(_vrSet != null ? _vrSet.magazine : null, _vrMagVar) == null ? " (new)" : "");
+            return VrMagVariantIds().Count > 0 ? "Magazine (all)" : "Magazine";
+        }
 
         static string LabelOf(string target)
         {
